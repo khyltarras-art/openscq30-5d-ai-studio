@@ -1314,7 +1314,7 @@ impl StudioApp {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Separator Engine:").strong().size(11.0).color(TEXT_MUT));
                             for (eng, lbl) in [
-                                (SeparatorEngine::StemgenRt, "🏆 StemgenRT (Real 4-Stem AI • 6 ms)"),
+                                (SeparatorEngine::StemgenRt, "🏆 StemgenRT FP16 (4-Stem AI • 6 ms)"),
                                 (SeparatorEngine::ArcaneBandSplit, "⚡ Arcane (Eco)"),
                                 (SeparatorEngine::StemMaskNet, "🎛 StemMaskNet (Eco)"),
                             ] {
@@ -2157,7 +2157,7 @@ impl StudioApp {
                     ui.label(RichText::new("Audio AI:").strong().size(11.0).color(VIOLET));
                     let mut eng_ch = false;
                     for (eng, short_lbl) in [
-                        (VideoAiEngine::StemgenRt, "🏆 StemgenRT (Real 4-Stem • 6ms)"),
+                        (VideoAiEngine::StemgenRt, "🏆 StemgenRT FP16 (4-Stem • 6ms)"),
                         (VideoAiEngine::ArcaneBandSplit, "⚡ Arcane (Eco)"),
                         (VideoAiEngine::StemMaskNet, "🎛 StemMaskNet"),
                         (VideoAiEngine::FastMatrix, "Fast Matrix"),

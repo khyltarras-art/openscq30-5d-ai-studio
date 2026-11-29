@@ -124,7 +124,7 @@ pub enum VideoAiEngine {
 impl VideoAiEngine {
     pub fn label(self) -> &'static str {
         match self {
-            Self::StemgenRt => "StemgenRT (Real 4-Stem AI • 6 ms)",
+            Self::StemgenRt => "StemgenRT FP16 (4-Stem AI • 6 ms)",
             Self::ArcaneBandSplit => "Arcane Band-Split (Eco)",
             Self::StemMaskNet => "StemMaskNet (24-ERB Eco)",
             Self::FastMatrix => "Fast Matrix (No Audio AI)",
@@ -1979,6 +1979,7 @@ pub struct VideoModeDsp {
     stemgen: Option<Box<StemgenRtEngine>>,
     hesuvi: Box<FullHesuvi7ChConvolver>,
     fdn: CinemaVelvetFdn,
+    discrete_sur_hold: u32,
 
     // Overhead .2 Atmos Pinna Filters (8.2 kHz notch + 11.8 kHz overhead shelf + short decorr)
     ht_notch: Biquad,
@@ -2056,6 +2057,7 @@ impl VideoModeDsp {
             stemgen: None,
             hesuvi: Box::new(FullHesuvi7ChConvolver::new(initial_profile)),
             fdn: CinemaVelvetFdn::new(),
+            discrete_sur_hold: 0,
             ht_notch: Biquad::peaking(8200.0, 2.2, -5.2),
             ht_shelf: Biquad::high_shelf(11_800.0, 3.0),
             ht_delay_l: [0.0; 32],
@@ -2256,7 +2258,30 @@ impl VideoModeDsp {
         let mut fdn_in_r = [0.0f32; VIDEO_BLOCK_SIZE];
         let mut blk_sq = 0.0f32;
 
-        if n_ch >= 6 {
+        // Detect whether 6/8ch virtual sinks carry true discrete surround vs stereo audio on FL/FR only!
+        let has_discrete_sur = if n_ch >= 6 {
+            let mut front_sq = 0.0f32;
+            let mut sur_sq = 0.0f32;
+            for i in 0..VIDEO_BLOCK_SIZE {
+                let b = i * n_ch;
+                front_sq += input[b] * input[b] + input[b + 1] * input[b + 1];
+                for c in 2..n_ch.min(8) {
+                    let v = input[b + c];
+                    sur_sq += v * v;
+                }
+            }
+            if sur_sq > 1e-6 && sur_sq > 1e-4 * front_sq {
+                self.discrete_sur_hold = 300; // ~1.6 s hold at 5.33 ms/block
+            } else {
+                self.discrete_sur_hold = self.discrete_sur_hold.saturating_sub(1);
+            }
+            self.discrete_sur_hold > 0
+        } else {
+            self.discrete_sur_hold = 0;
+            false
+        };
+
+        if has_discrete_sur {
             // Native discrete 5.1 / 7.1 cinema stream sculpted by GPU Acoustic-Space AI + 4-Stem Mixer!
             for i in 0..VIDEO_BLOCK_SIZE {
                 let b = i * n_ch;

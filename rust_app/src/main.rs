@@ -95,7 +95,7 @@ impl ApplicationHandler<HostEvent> for StudioHost {
         }
         let icon_rgba = generate_icon_rgba(64, TrayState::Live5d);
         let mut attrs = Window::default_attributes()
-            .with_title("OpenSCQ30 5D AI Studio v2.5 — Real-Time 4-Stem AI & GPU Cinema")
+            .with_title("OpenSCQ30 5D AI Studio v2.5.1 — Pure FP16 4-Stem AI & GPU Cinema")
             .with_inner_size(LogicalSize::new(1240.0, 820.0))
             .with_min_inner_size(LogicalSize::new(1020.0, 680.0))
             .with_visible(!self.start_minimized);
@@ -314,7 +314,7 @@ fn main() {
     if args.iter().any(|a| a == "--check-gpu") {
         let rep = gpu_vision::run_full_gpu_diagnostic();
         let report = format!(
-            "OpenSCQ30 5D AI Studio v2.4 — Hardware GPU Compatibility Report\n{}\n{}\n",
+            "OpenSCQ30 5D AI Studio v2.5.1 — Hardware GPU Compatibility Report\n{}\n{}\n",
             rep.summary_line, rep.details
         );
         let _ = std::fs::write("gpu_check_result.txt", &report);

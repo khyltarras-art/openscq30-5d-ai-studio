@@ -31,7 +31,7 @@ pub enum SeparatorEngine {
 impl SeparatorEngine {
     pub fn label(self) -> &'static str {
         match self {
-            Self::StemgenRt => "StemgenRT (Real 4-Stem AI • 6 ms)",
+            Self::StemgenRt => "StemgenRT FP16 (4-Stem AI • 6 ms)",
             Self::ArcaneBandSplit => "Arcane Band-Split (Eco)",
             Self::StemMaskNet => "StemMaskNet (24-ERB Eco)",
         }

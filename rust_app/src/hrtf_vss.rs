@@ -154,6 +154,13 @@ impl StemMixerParams {
         out
     }
 
+    /// True when the user has engaged Solo, Mute, or moved any stem fader away from unity (100%).
+    pub fn is_active_override(&self) -> bool {
+        self.solo.iter().any(|&s| s)
+            || self.mute.iter().any(|&m| m)
+            || self.gains.iter().any(|&g| (g - 1.0).abs() > 0.015)
+    }
+
     pub fn apply_quick_preset(&mut self, idx: usize) {
         self.mute = [false; 4];
         self.solo = [false; 4];
@@ -175,8 +182,9 @@ impl StemMixerParams {
                 self.cinema_night_mode = true;
             }
             2 => {
-                // Live Karaoke / Instrumental (suppresses vocals ~ -18 dB!)
-                self.gains = [0.12, 1.12, 1.15, 1.18];
+                // Live Karaoke / Instrumental (true 0% Vocal mute!)
+                self.gains = [0.0, 1.05, 1.08, 1.12];
+                self.mute = [true, false, false, false];
                 self.vocal_intimacy = 0.25;
                 self.ambient_spread = 0.92;
                 self.auto_dialogue_duck = 0.0;
@@ -925,6 +933,7 @@ pub struct Spatial5DProcessor {
     last_head_size: f32,
     custom_bank: Option<HrirBank>,
     stemgen: Option<Box<StemgenRtEngine>>,
+    discrete_sur_hold: u32,
     sg_sub_lp_l: f32,
     sg_sub_lp_r: f32,
     sg_ub_lp_l: f32,
@@ -1070,6 +1079,7 @@ impl Spatial5DProcessor {
             dsp_ms: 0.0,
             custom_bank: None,
             stemgen: None,
+            discrete_sur_hold: 0,
             sg_sub_lp_l: 0.0,
             sg_sub_lp_r: 0.0,
             sg_ub_lp_l: 0.0,
@@ -1157,25 +1167,38 @@ impl Spatial5DProcessor {
         let mut ref_l = [0.0f32; BLOCK_SIZE];
         let mut ref_r = [0.0f32; BLOCK_SIZE];
 
+        let mut has_discrete_sur = false;
         if n_ch == 2 {
             for i in 0..BLOCK_SIZE {
                 ref_l[i] = input[i * 2];
                 ref_r[i] = input[i * 2 + 1];
             }
+            self.discrete_sur_hold = 0;
         } else if n_ch >= 6 {
+            let mut front_sq = 0.0f32;
+            let mut sur_sq = 0.0f32;
             for i in 0..BLOCK_SIZE {
                 let b = i * n_ch;
                 let (fl, fr, fc, lfe, bl, br) = (input[b], input[b + 1], input[b + 2], input[b + 3], input[b + 4], input[b + 5]);
                 let (sl, sr) = if n_ch >= 8 { (input[b + 6], input[b + 7]) } else { (0.0, 0.0) };
+                front_sq += fl * fl + fr * fr;
+                sur_sq += fc * fc + lfe * lfe + bl * bl + br * br + sl * sl + sr * sr;
                 ref_l[i] = fl + 0.707 * fc + 0.65 * bl + 0.65 * sl + 0.35 * lfe;
                 ref_r[i] = fr + 0.707 * fc + 0.65 * br + 0.65 * sr + 0.35 * lfe;
             }
+            if sur_sq > 1e-6 && sur_sq > 1e-4 * front_sq {
+                self.discrete_sur_hold = 150; // ~1.6 s hold once real discrete 5.1/7.1 audio is detected
+            } else {
+                self.discrete_sur_hold = self.discrete_sur_hold.saturating_sub(1);
+            }
+            has_discrete_sur = self.discrete_sur_hold > 0;
         } else {
             for i in 0..BLOCK_SIZE {
                 let m = input[i * n_ch];
                 ref_l[i] = m;
                 ref_r[i] = m;
             }
+            self.discrete_sur_hold = 0;
         }
 
         // STFT Analysis + Dual-Neural Audio AI v2
@@ -1198,12 +1221,54 @@ impl Spatial5DProcessor {
         self.ai.analyze_and_separate(&self.stft_l, &self.stft_r, &self.spec_l, &self.spec_r);
 
         if !self.params.enabled {
-            for i in 0..BLOCK_SIZE {
-                out_stereo[i * 2] = ref_l[i];
-                out_stereo[i * 2 + 1] = ref_r[i];
+            // Even with 5D/VSS OFF, honor Live 4-Stem Solo/Mute/Faders in pure dry stereo!
+            if self.params.stem_mixer.is_active_override()
+                && self.params.separator_engine == SeparatorEngine::StemgenRt
+            {
+                let eff_g = self.params.stem_mixer.effective_gains();
+                let sg = self.stemgen.get_or_insert_with(|| Box::new(StemgenRtEngine::new()));
+                let mut sg_voc_l = [0.0f32; BLOCK_SIZE];
+                let mut sg_voc_r = [0.0f32; BLOCK_SIZE];
+                let mut sg_bass_l = [0.0f32; BLOCK_SIZE];
+                let mut sg_bass_r = [0.0f32; BLOCK_SIZE];
+                let mut sg_drum_l = [0.0f32; BLOCK_SIZE];
+                let mut sg_drum_r = [0.0f32; BLOCK_SIZE];
+                let mut sg_oth_l = [0.0f32; BLOCK_SIZE];
+                let mut sg_oth_r = [0.0f32; BLOCK_SIZE];
+                sg.process_block_48k(
+                    &ref_l, &ref_r,
+                    &mut sg_voc_l, &mut sg_voc_r,
+                    &mut sg_bass_l, &mut sg_bass_r,
+                    &mut sg_drum_l, &mut sg_drum_r,
+                    &mut sg_oth_l, &mut sg_oth_r,
+                );
+                let mut dry_l = [0.0f32; BLOCK_SIZE];
+                let mut dry_r = [0.0f32; BLOCK_SIZE];
+                for i in 0..BLOCK_SIZE {
+                    let l = (sg_voc_l[i] * eff_g[0] + sg_bass_l[i] * eff_g[1] + sg_drum_l[i] * eff_g[2] + sg_oth_l[i] * eff_g[3]).clamp(-0.98, 0.98);
+                    let r = (sg_voc_r[i] * eff_g[0] + sg_bass_r[i] * eff_g[1] + sg_drum_r[i] * eff_g[2] + sg_oth_r[i] * eff_g[3]).clamp(-0.98, 0.98);
+                    dry_l[i] = l;
+                    dry_r[i] = r;
+                    out_stereo[i * 2] = l;
+                    out_stereo[i * 2 + 1] = r;
+                }
+                let stem_rms = |a: &[f32; BLOCK_SIZE], b: &[f32; BLOCK_SIZE]| -> f32 {
+                    let s: f32 = a.iter().zip(b.iter()).map(|(x, y)| 0.5 * (x * x + y * y)).sum();
+                    (s / (BLOCK_SIZE as f32)).sqrt()
+                };
+                let (rv, rb, rd, ro) = (stem_rms(&sg_voc_l, &sg_voc_r), stem_rms(&sg_bass_l, &sg_bass_r), stem_rms(&sg_drum_l, &sg_drum_r), stem_rms(&sg_oth_l, &sg_oth_r));
+                let rtot = (rv + rb + rd + ro).max(1e-4);
+                self.ai.set_external_stems(rv / rtot, rb / rtot, rd / rtot, ro / rtot);
+                let zero9 = [[0.0f32; BLOCK_SIZE]; 9];
+                self.update_meters(&dry_l, &dry_r, &zero9);
+            } else {
+                for i in 0..BLOCK_SIZE {
+                    out_stereo[i * 2] = ref_l[i];
+                    out_stereo[i * 2 + 1] = ref_r[i];
+                }
+                let zero9 = [[0.0f32; BLOCK_SIZE]; 9];
+                self.update_meters(&ref_l, &ref_r, &zero9);
             }
-            let zero9 = [[0.0f32; BLOCK_SIZE]; 9];
-            self.update_meters(&ref_l, &ref_r, &zero9);
             return;
         }
 
@@ -1235,18 +1300,19 @@ impl Spatial5DProcessor {
         let mut rev_l = [0.0f32; BLOCK_SIZE];
         let mut rev_r = [0.0f32; BLOCK_SIZE];
 
-        if n_ch >= 6 {
+        if has_discrete_sur {
+            let eff_g = p.stem_mixer.effective_gains();
             for i in 0..BLOCK_SIZE {
                 let b = i * n_ch;
-                ch9[0][i] = input[b];
-                ch9[1][i] = input[b + 1];
-                ch9[2][i] = input[b + 2] * (0.85 + 0.35 * vocal_lock) * dlg_gain;
-                lfe_sig[i] = input[b + 3] * (0.65 + 0.85 * lfe_punch);
-                ch9[5][i] = input[b + 4] * (0.85 + 0.45 * immersion);
-                ch9[6][i] = input[b + 5] * (0.85 + 0.45 * immersion);
+                ch9[0][i] = input[b] * eff_g[2];
+                ch9[1][i] = input[b + 1] * eff_g[2];
+                ch9[2][i] = input[b + 2] * (0.85 + 0.35 * vocal_lock) * dlg_gain * eff_g[0];
+                lfe_sig[i] = input[b + 3] * (0.65 + 0.85 * lfe_punch) * eff_g[1];
+                ch9[5][i] = input[b + 4] * (0.85 + 0.45 * immersion) * eff_g[3];
+                ch9[6][i] = input[b + 5] * (0.85 + 0.45 * immersion) * eff_g[3];
                 if n_ch >= 8 {
-                    ch9[3][i] = input[b + 6] * (0.85 + 0.40 * immersion);
-                    ch9[4][i] = input[b + 7] * (0.85 + 0.40 * immersion);
+                    ch9[3][i] = input[b + 6] * (0.85 + 0.40 * immersion) * eff_g[3];
+                    ch9[4][i] = input[b + 7] * (0.85 + 0.40 * immersion) * eff_g[3];
                 } else {
                     ch9[3][i] = 0.55 * ch9[5][i];
                     ch9[4][i] = 0.55 * ch9[6][i];
@@ -1254,7 +1320,7 @@ impl Spatial5DProcessor {
             }
             for k in 0..N_BINS {
                 let sus = if anti_smear { (1.0 - 0.88 * self.ai.m_transient[k]).clamp(0.12, 1.0) } else { 1.0 };
-                let hm = self.ai.m_ambient[k] * sus * self.ai.prior_height[k] * 0.75 * height_5d;
+                let hm = self.ai.m_ambient[k] * sus * self.ai.prior_height[k] * 0.75 * height_5d * eff_g[3];
                 self.spec_tmp[k] = self.spec_l[k] * hm;
             }
             let mut o_hl = self.ola_9[7];
@@ -1263,7 +1329,7 @@ impl Spatial5DProcessor {
 
             for k in 0..N_BINS {
                 let sus = if anti_smear { (1.0 - 0.88 * self.ai.m_transient[k]).clamp(0.12, 1.0) } else { 1.0 };
-                let hm = self.ai.m_ambient[k] * sus * self.ai.prior_height[k] * 0.75 * height_5d;
+                let hm = self.ai.m_ambient[k] * sus * self.ai.prior_height[k] * 0.75 * height_5d * eff_g[3];
                 self.spec_tmp[k] = self.spec_r[k] * hm;
             }
             let mut o_hr = self.ola_9[8];

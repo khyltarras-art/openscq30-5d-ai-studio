@@ -643,13 +643,29 @@ fn resample_interleaved(src: &[f32], ch: usize, orig_sr: u32, target_sr: u32) ->
     let n_out = ((n_in as f64) * (target_sr as f64) / (orig_sr as f64)).round().max(1.0) as usize;
     let mut out = vec![0.0f32; n_out * ch];
     let ratio = (n_in as f64) / (n_out as f64);
-    for i in 0..n_out {
-        let pos = (i as f64) * ratio;
-        let idx = (pos as usize).min(n_in - 1);
-        let next = (idx + 1).min(n_in - 1);
-        let frac = (pos - idx as f64) as f32;
-        for c in 0..ch {
-            out[i * ch + c] = src[idx * ch + c] * (1.0 - frac) + src[next * ch + c] * frac;
+    if ratio > 1.5 {
+        // Anti-aliased box-filter decimation (essential for 192 kHz / 96 kHz VB-Cable -> 48 kHz!)
+        for i in 0..n_out {
+            let s0 = ((i as f64) * ratio).floor() as usize;
+            let s1 = ((((i + 1) as f64) * ratio).ceil() as usize).min(n_in).max(s0 + 1);
+            let inv = 1.0f32 / ((s1 - s0) as f32);
+            for c in 0..ch {
+                let mut sum = 0.0f32;
+                for s in s0..s1 {
+                    sum += src[s * ch + c];
+                }
+                out[i * ch + c] = sum * inv;
+            }
+        }
+    } else {
+        for i in 0..n_out {
+            let pos = (i as f64) * ratio;
+            let idx = (pos as usize).min(n_in - 1);
+            let next = (idx + 1).min(n_in - 1);
+            let frac = (pos - idx as f64) as f32;
+            for c in 0..ch {
+                out[i * ch + c] = src[idx * ch + c] * (1.0 - frac) + src[next * ch + c] * frac;
+            }
         }
     }
     out
@@ -719,8 +735,13 @@ fn run_wasapi_live_loop(
                     let nf = num_frames as usize;
                     let ch = cap_ch as usize;
                     if (flags & 0x2) != 0 || data_ptr.is_null() {
-                        // AUDCLNT_BUFFERFLAGS_SILENT
-                        accum.resize(accum.len() + nf * ch, 0.0);
+                        // AUDCLNT_BUFFERFLAGS_SILENT (scale frame count when cap_sr != 48 kHz!)
+                        let nf_48 = if cap_sr == SAMPLE_RATE as u32 {
+                            nf
+                        } else {
+                            ((nf as f64) * (SAMPLE_RATE as f64) / (cap_sr.max(1) as f64)).round().max(1.0) as usize
+                        };
+                        accum.resize(accum.len() + nf_48 * ch, 0.0);
                     } else {
                         let slice = std::slice::from_raw_parts(data_ptr as *const f32, nf * ch);
                         if cap_sr == SAMPLE_RATE as u32 {
@@ -886,7 +907,12 @@ fn run_wasapi_video_sync_loop(
                     let nf = num_frames as usize;
                     let ch = cap_ch as usize;
                     if (flags & 0x2) != 0 || data_ptr.is_null() {
-                        accum.resize(accum.len() + nf * ch, 0.0);
+                        let nf_48 = if cap_sr == SAMPLE_RATE as u32 {
+                            nf
+                        } else {
+                            ((nf as f64) * (SAMPLE_RATE as f64) / (cap_sr.max(1) as f64)).round().max(1.0) as usize
+                        };
+                        accum.resize(accum.len() + nf_48 * ch, 0.0);
                     } else {
                         let slice = std::slice::from_raw_parts(data_ptr as *const f32, nf * ch);
                         if cap_sr == SAMPLE_RATE as u32 {
