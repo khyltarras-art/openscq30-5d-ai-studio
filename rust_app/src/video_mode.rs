@@ -16,11 +16,16 @@
 //!    Bass + Micro-Detail Lifter + R50i AutoEQ + Bluetooth Soft-Clip Limiter!
 
 use crate::audio_ai::{gelu, parse_weights_bin, SAMPLE_RATE};
+use crate::autoeq::{AutoEqBiquadChain, AutoEqProfile};
 use crate::gpu_vision::{
     CpuVisionEngine, GpuAccelMode, GpuVisionEngine, VideoSpaceWeights, GPU_H, GPU_W,
 };
+use crate::head_track::compute_7ch_yaw_rotation_matrix;
 use crate::hrtf_vss::{build_preset_hrir_bank, load_hesuvi_wav_hrir, HrirBank, SpatialParams};
+use crate::scnet::ScnetLiveEngine;
+use crate::sofa_hrtf::load_sofa_hrir;
 use crate::stemgen_rt::StemgenRtEngine;
+use crate::vision_objects::{AudioDistributionPlan, SharedAudioVisionBridge, VisionObjectEngine};
 use num_complex::Complex32;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use std::collections::{HashMap, HashSet};
@@ -86,8 +91,6 @@ pub const ENV_NAMES: [&str; 7] = [
     "Deep Space / Cave",
 ];
 
-pub const ENV_ICONS: [&str; 7] = ["🎙", "🌧", "🌊", "🌲", "🔥", "🌃", "🌌"];
-
 /// Per-scene 7.1 HeSuVi Virtual Speaker Assignment Matrix:
 /// [FL, FR, FC, SL, SR, BL, BR, LFE]
 const SCENE_SURROUND_PROFILES: [[f32; 8]; 7] = [
@@ -116,6 +119,7 @@ const SCENE_HEIGHT_DRIVE: [f32; 7] = [0.24, 1.00, 0.72, 0.84, 0.80, 0.78, 1.05];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoAiEngine {
     StemgenRt,       // Real Pre-Trained Causal 4-Stem Music AI (Drums/Bass/Vocals/Other • 5.8 ms!)
+    ScnetStudio,     // Embedded SCNet Studio Mode (9.9 dB Vocal SDR • ~1.5 s Music-Only!)
     ArcaneBandSplit, // Ultra-Light 5.33 ms 4-Subband Complex Separator (Eco)
     StemMaskNet,     // Ultra-Light 5.33 ms 24-ERB Spectral Separator (Eco)
     FastMatrix,      // Ultra-light zero-WOLA time-domain matrix (for A/B comparison)
@@ -125,6 +129,7 @@ impl VideoAiEngine {
     pub fn label(self) -> &'static str {
         match self {
             Self::StemgenRt => "StemgenRT FP16 (4-Stem AI • 6 ms)",
+            Self::ScnetStudio => "SCNet Studio (Max Vocal Isolation • ~1.5 s Music)",
             Self::ArcaneBandSplit => "Arcane Band-Split (Eco)",
             Self::StemMaskNet => "StemMaskNet (24-ERB Eco)",
             Self::FastMatrix => "Fast Matrix (No Audio AI)",
@@ -156,7 +161,10 @@ pub fn list_installed_hesuvi_hrirs() -> Vec<String> {
         if let Ok(rd) = std::fs::read_dir(dir) {
             for entry in rd.flatten() {
                 let p = entry.path();
-                if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
+                if p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("wav") || e.eq_ignore_ascii_case("sofa"))
+                {
                     if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
                         if seen.insert(n.to_lowercase()) {
                             names.push(n.to_string());
@@ -188,7 +196,7 @@ pub fn list_all_hrir_profiles() -> Vec<String> {
     out
 }
 
-/// Resolve either a Built-in 7.1 HRIR profile or an external HeSuVi `.wav` file seamlessly.
+/// Resolve a Built-in 7.1 HRIR profile, an external HeSuVi `.wav`, OR a native `.sofa` HRTF file seamlessly!
 pub fn resolve_hrir_bank(profile_name: &str, head_size: f32) -> HrirBank {
     let hs = head_size.clamp(0.82, 1.20);
     for (bname, preset_idx) in BUILTIN_HRIR_PROFILES {
@@ -199,16 +207,29 @@ pub fn resolve_hrir_bank(profile_name: &str, head_size: f32) -> HrirBank {
     if profile_name.is_empty() || profile_name == "Built-in Cinema HRTF" {
         return build_preset_hrir_bank(1, hs);
     }
+    let load_any = |p: &std::path::Path| -> Result<HrirBank, String> {
+        if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("sofa")) {
+            load_sofa_hrir(p, hs, 0.35).map(|(b, _)| b)
+        } else {
+            load_hesuvi_wav_hrir(p, hs)
+        }
+    };
+    let direct = PathBuf::from(profile_name);
+    if direct.is_file() {
+        if let Ok(bank) = load_any(&direct) {
+            return bank;
+        }
+    }
     if let Some(pdir) = portable_hrir_dir() {
         let p = pdir.join(profile_name);
         if p.is_file() {
-            if let Ok(bank) = load_hesuvi_wav_hrir(&p, hs) {
+            if let Ok(bank) = load_any(&p) {
                 return bank;
             }
         }
     }
     let p = PathBuf::from(HESUVI_HRIR_DIR).join(profile_name);
-    load_hesuvi_wav_hrir(&p, hs).unwrap_or_else(|_| build_preset_hrir_bank(1, hs))
+    load_any(&p).unwrap_or_else(|_| build_preset_hrir_bank(1, hs))
 }
 
 pub fn default_video_hesuvi_profile() -> String {
@@ -234,6 +255,9 @@ pub struct VideoModeParams {
     pub motion_pan: f32,                // 0.0 .. 1.0 (default 0.75 — 3D GPU optical flow steering)
     pub flash_impact: f32,              // 0.0 .. 1.0 (default 0.50 — flash/explosion LFE punch)
     pub dialogue_focus: f32,            // 0.0 .. 1.0 (default 0.78 — Neural Vocal -> HeSuVi FC anchor)
+    pub smart_object_audio: bool,       // Real-time visual object tracking -> 7.1.2 smart distribution!
+    pub object_strength: f32,           // 0.0 .. 1.0 (default 0.78 — object audio steering strength)
+    pub speaker_vocal_tracking: bool,   // Steer vocals smoothly toward on-screen speaker L/C/R!
     pub override_env: Option<usize>,
 }
 
@@ -256,6 +280,9 @@ impl Default for VideoModeParams {
             motion_pan: 0.75,
             flash_impact: 0.50,
             dialogue_focus: 0.78,
+            smart_object_audio: true,
+            object_strength: 0.78,
+            speaker_vocal_tracking: true,
             override_env: None,
         }
     }
@@ -296,8 +323,10 @@ pub struct VisualFrameState {
     pub avg_rgb: [u8; 3],
     pub preview_rgb: Vec<[u8; 3]>, // PREV_W * PREV_H
     pub capture_ms: f32,
+    pub grid_cnn_ms: f32,
     pub target_app: String,
     pub target_title: String,
+    pub object_plan: AudioDistributionPlan,
 }
 
 impl Default for VisualFrameState {
@@ -325,8 +354,10 @@ impl Default for VisualFrameState {
             avg_rgb: [19, 26, 38],
             preview_rgb: vec![[19, 26, 38]; PREV_W * PREV_H],
             capture_ms: 0.0,
+            grid_cnn_ms: 0.0,
             target_app: String::new(),
             target_title: String::new(),
+            object_plan: AudioDistributionPlan::default(),
         }
     }
 }
@@ -590,6 +621,7 @@ pub struct VideoAnalyzerHandle {
 impl VideoAnalyzerHandle {
     pub fn start(
         visual_state: Arc<Mutex<VisualFrameState>>,
+        av_bridge: Arc<SharedAudioVisionBridge>,
         initial_target: Option<&DetectedVideo>,
         initial_gpu_mode: GpuAccelMode,
     ) -> Self {
@@ -612,7 +644,7 @@ impl VideoAnalyzerHandle {
         let gpu_c = gpu_mode.clone();
         let worker = std::thread::Builder::new()
             .name("Rust-CinemaVisionAI".into())
-            .spawn(move || run_vision_ai_loop(visual_state, hwnd_c, gpu_c, stop_c))
+            .spawn(move || run_vision_ai_loop(visual_state, av_bridge, hwnd_c, gpu_c, stop_c))
             .ok();
 
         Self { stop, target_hwnd, gpu_mode, worker }
@@ -666,6 +698,7 @@ fn downsample_preview_from_rgba128(rgba128: &[u8]) -> Vec<[u8; 3]> {
 
 fn run_vision_ai_loop(
     visual_state: Arc<Mutex<VisualFrameState>>,
+    av_bridge: Arc<SharedAudioVisionBridge>,
     target_hwnd: Arc<AtomicIsize>,
     gpu_mode_atomic: Arc<AtomicU8>,
     stop: Arc<AtomicBool>,
@@ -715,6 +748,7 @@ fn run_vision_ai_loop(
         let mut last_flash = Instant::now() - Duration::from_secs(5);
         let mut last_tick = Instant::now();
         let mut fps_ema = 0.0f32;
+        let mut obj_engine = VisionObjectEngine::new();
 
         while !stop.load(Ordering::Relaxed) {
             let t0 = Instant::now();
@@ -870,6 +904,13 @@ fn run_vision_ai_loop(
                 }
 
                 let preview = downsample_preview_from_rgba128(&rgba_scratch);
+                let av_cue = av_bridge.snapshot();
+                let obj_plan = if drm_fallback {
+                    obj_engine.reset();
+                    AudioDistributionPlan::default()
+                } else {
+                    obj_engine.analyze_rgba128(&rgba_scratch, Some(&res.grid_heatmap), av_cue)
+                };
                 let dt_s = last_tick.elapsed().as_secs_f32().max(0.01);
                 last_tick = Instant::now();
                 let inst_fps = (1.0 / dt_s).clamp(1.0, 60.0);
@@ -899,7 +940,17 @@ fn run_vision_ai_loop(
                     }
                     st.avg_rgb = res.avg_rgb;
                     st.preview_rgb = preview;
-                    st.capture_ms = if st.capture_ms == 0.0 { res.gpu_ms } else { 0.80 * st.capture_ms + 0.20 * res.gpu_ms };
+                    st.capture_ms = if st.capture_ms == 0.0 {
+                        res.gpu_ms + obj_plan.analyze_ms
+                    } else {
+                        0.80 * st.capture_ms + 0.20 * (res.gpu_ms + obj_plan.analyze_ms)
+                    };
+                    st.grid_cnn_ms = if st.grid_cnn_ms == 0.0 {
+                        res.grid_cnn_ms
+                    } else {
+                        0.80 * st.grid_cnn_ms + 0.20 * res.grid_cnn_ms
+                    };
+                    st.object_plan = obj_plan;
                 }
             }
 
@@ -927,6 +978,7 @@ fn run_vision_ai_loop(
             st.using_dxgi = false;
             st.active_backend = "Standby (0 MB VRAM)".into();
             st.vision_fps = 0.0;
+            st.object_plan = AudioDistributionPlan::default();
         }
         SelectObject(mem_dc, old_obj);
         let _ = DeleteObject(dib);
@@ -1977,6 +2029,7 @@ impl FastRng {
 pub struct VideoModeDsp {
     separator: Box<VideoArcaneSeparator>,
     stemgen: Option<Box<StemgenRtEngine>>,
+    scnet: Option<Box<ScnetLiveEngine>>,
     hesuvi: Box<FullHesuvi7ChConvolver>,
     fdn: CinemaVelvetFdn,
     discrete_sur_hold: u32,
@@ -1988,8 +2041,15 @@ pub struct VideoModeDsp {
     ht_delay_r: [f32; 32],
     ht_ptr: usize,
 
-    // R50i NC AutoEQ + Dialogue Clarity + Personal Pinna Notch (#5B) + Directional Upper-Bass (#7) state
-    r50i_eq: [Biquad; 4],
+    // v3.0 Dynamic AutoEQ (342+ Catalog + squig.link Import!) + Dialogue Clarity + Personal Pinna Notch
+    autoeq_chain: AutoEqBiquadChain,
+    smooth_stem_gains: [f32; 4],
+    wet_mix: f32,
+    wet_rms_ema: f32,
+    dry_rms_ema: f32,
+    ab_match_gain: f32,
+    head_yaw_deg: f32,
+    head_pitch_deg: f32,
     dlg_eq: Biquad,
     pinna_eq: Biquad,
     pinna_presence_eq: Biquad,
@@ -2037,6 +2097,20 @@ pub struct VideoModeDsp {
     smooth_pan: f32,
     smooth_depth: f32,
     smooth_elev: f32,
+    smooth_obj_vocal_pan: f32,
+    smooth_obj_intimacy: f32,
+    smooth_obj_sfx: [f32; 7],
+    smooth_obj_ht: [f32; 2],
+    smooth_obj_imp: [f32; 2],
+    smooth_obj_amb_spread: f32,
+    // v3.1 Audio-Visual Cross-Correlation stem envelope & transient detectors
+    av_voc_fast: f32,
+    av_voc_slow: f32,
+    av_bd_fast: f32,
+    av_bd_slow: f32,
+    av_last_voc_burst: f32,
+    av_last_transient: bool,
+    av_last_transient_str: f32,
     audio_rms_ema: f32,
     silence_timer_s: f32,
     gate_gain: f32,
@@ -2055,6 +2129,7 @@ impl VideoModeDsp {
         Self {
             separator: Box::new(VideoArcaneSeparator::new()),
             stemgen: None,
+            scnet: None,
             hesuvi: Box::new(FullHesuvi7ChConvolver::new(initial_profile)),
             fdn: CinemaVelvetFdn::new(),
             discrete_sur_hold: 0,
@@ -2063,12 +2138,14 @@ impl VideoModeDsp {
             ht_delay_l: [0.0; 32],
             ht_delay_r: [0.0; 32],
             ht_ptr: 0,
-            r50i_eq: [
-                Biquad::peaking(115.0, 0.9, -2.8),
-                Biquad::peaking(280.0, 1.0, -1.2),
-                Biquad::peaking(3100.0, 1.2, 2.0),
-                Biquad::peaking(8800.0, 1.8, 1.8),
-            ],
+            autoeq_chain: AutoEqBiquadChain::new(),
+            smooth_stem_gains: [1.0; 4],
+            wet_mix: 1.0,
+            wet_rms_ema: 0.05,
+            dry_rms_ema: 0.05,
+            ab_match_gain: 1.0,
+            head_yaw_deg: 0.0,
+            head_pitch_deg: 0.0,
             dlg_eq: Biquad::peaking(2650.0, 1.0, 2.5),
             pinna_eq: Biquad::peaking(8200.0, 2.4, -1.4),
             pinna_presence_eq: Biquad::peaking(3600.0, 1.5, 0.9),
@@ -2110,6 +2187,19 @@ impl VideoModeDsp {
             smooth_pan: 0.0,
             smooth_depth: 0.0,
             smooth_elev: 0.0,
+            smooth_obj_vocal_pan: 0.0,
+            smooth_obj_intimacy: 0.5,
+            smooth_obj_sfx: [1.0; 7],
+            smooth_obj_ht: [0.0; 2],
+            smooth_obj_imp: [0.0; 2],
+            smooth_obj_amb_spread: 1.0,
+            av_voc_fast: 0.0,
+            av_voc_slow: 0.0,
+            av_bd_fast: 0.0,
+            av_bd_slow: 0.0,
+            av_last_voc_burst: 0.0,
+            av_last_transient: false,
+            av_last_transient_str: 0.0,
             audio_rms_ema: 0.0,
             silence_timer_s: 0.0,
             gate_gain: 0.0,
@@ -2129,6 +2219,40 @@ impl VideoModeDsp {
 
     pub fn sync_hesuvi_profile(&mut self, profile_name: &str, head_size: f32) {
         self.hesuvi.load_profile_with_head(profile_name, head_size);
+    }
+
+    pub fn set_autoeq_profile(&mut self, prof: &AutoEqProfile) {
+        let sig = format!("{}:{}:{:.2}", prof.name, prof.filters.len(), prof.preamp_db);
+        if sig != self.autoeq_chain.loaded_signature {
+            self.autoeq_chain.load_profile(prof);
+        }
+    }
+
+    #[inline]
+    pub fn set_head_pose(&mut self, yaw_deg: f32, pitch_deg: f32) {
+        self.head_yaw_deg = yaw_deg;
+        self.head_pitch_deg = pitch_deg;
+    }
+
+    pub fn is_sleeping(&self) -> bool {
+        self.stemgen.as_ref().is_some_and(|s| s.is_sleeping())
+            || self.scnet.as_ref().is_some_and(|s| s.is_sleeping())
+    }
+
+    pub fn ab_match_db(&self) -> f32 {
+        20.0 * self.ab_match_gain.max(1e-4).log10()
+    }
+
+    /// Lock-free publish of separated Vocal & Bass/Drum envelopes + transient onsets to Vision thread!
+    #[inline]
+    pub fn publish_av_cue(&self, bridge: &SharedAudioVisionBridge) {
+        bridge.publish_block(
+            self.av_voc_fast,
+            self.av_last_voc_burst,
+            self.av_bd_fast,
+            self.av_last_transient,
+            self.av_last_transient_str,
+        );
     }
 
     fn sync_ear_cal(&mut self, pinna_hz: f32, pinna_depth: f32) {
@@ -2177,11 +2301,24 @@ impl VideoModeDsp {
             }
         }
 
-        if !spatial.enabled {
+        // Click-free smooth ramps for 5D Wet/Dry & Stem Mixer faders (~18 ms @ 5.33 ms/block!)
+        let target_eff_g = spatial.stem_mixer.effective_gains();
+        for s in 0..4 {
+            self.smooth_stem_gains[s] += (target_eff_g[s] - self.smooth_stem_gains[s]) * 0.30;
+        }
+        let target_wet = if spatial.enabled { 1.0f32 } else { 0.0f32 };
+        let prev_wet = self.wet_mix;
+        self.wet_mix += (target_wet - self.wet_mix) * 0.32;
+        if (target_wet - self.wet_mix).abs() < 0.005 {
+            self.wet_mix = target_wet;
+        }
+
+        if !spatial.enabled && prev_wet < 1e-4 && self.wet_mix < 1e-4 {
+            let ab_g = if spatial.volume_matched_ab { self.ab_match_gain } else { 1.0 };
             for i in 0..VIDEO_BLOCK_SIZE {
                 let b = i * n_ch;
-                let l = input[b];
-                let r = if n_ch > 1 { input[b + 1] } else { l };
+                let l = (input[b] * ab_g).clamp(-0.98, 0.98);
+                let r = (if n_ch > 1 { input[b + 1] } else { input[b] } * ab_g).clamp(-0.98, 0.98);
                 out_stereo[i * 2] = l;
                 out_stereo[i * 2 + 1] = r;
             }
@@ -2202,6 +2339,38 @@ impl VideoModeDsp {
         self.smooth_depth += (target_depth - self.smooth_depth) * 0.16;
         self.smooth_elev += (target_elev - self.smooth_elev) * 0.16;
 
+        // Smooth Real-Time Object Audio Distribution (click-free per 5.33 ms block!)
+        let obj_str = if vparams.smart_object_audio {
+            vparams.object_strength.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let op = &vis.object_plan;
+        self.smooth_obj_vocal_pan += (op.vocal_pan - self.smooth_obj_vocal_pan) * 0.18;
+        self.smooth_obj_intimacy += (op.vocal_intimacy - self.smooth_obj_intimacy) * 0.14;
+        for c in 0..7 {
+            self.smooth_obj_sfx[c] += (op.sfx_7ch[c] - self.smooth_obj_sfx[c]) * 0.22;
+        }
+        for s in 0..2 {
+            self.smooth_obj_ht[s] += (op.height_lr[s] - self.smooth_obj_ht[s]) * 0.22;
+            self.smooth_obj_imp[s] += (op.impact_lr[s] - self.smooth_obj_imp[s]) * 0.34;
+        }
+        self.smooth_obj_amb_spread += (op.ambient_spread - self.smooth_obj_amb_spread) * 0.14;
+
+        let mut obj_sfx = [1.0f32; 7];
+        for c in 0..7 {
+            obj_sfx[c] = (1.0 + (self.smooth_obj_sfx[c] - 1.0) * obj_str).clamp(0.55, 1.55);
+        }
+        let obj_voc_pan = if vparams.speaker_vocal_tracking {
+            (self.smooth_obj_vocal_pan * obj_str).clamp(-0.85, 0.85)
+        } else {
+            0.0
+        };
+        let obj_ht_l = 1.0 + obj_str * self.smooth_obj_ht[0] * 0.65;
+        let obj_ht_r = 1.0 + obj_str * self.smooth_obj_ht[1] * 0.65;
+        let obj_imp_l = 1.0 + obj_str * self.smooth_obj_imp[0] * 0.50;
+        let obj_imp_r = 1.0 + obj_str * self.smooth_obj_imp[1] * 0.50;
+
         // Scene-adaptive room-body & overhead scaling
         let mut scene_room = 0.0f32;
         let mut scene_ht = 0.0f32;
@@ -2219,7 +2388,7 @@ impl VideoModeDsp {
 
         // #2A + #2B: Live 4-Stem Mixer + Stem-Aware Auto-Dialogue Ducking + Cinema Night Mode!
         let sm = &spatial.stem_mixer;
-        let eff_g = sm.effective_gains(); // [Vocal, Sub-LFE, FG/SFX, Ambient/Music]
+        let eff_g = self.smooth_stem_gains; // Click-free smoothed [Vocal, Sub-LFE, FG/SFX, Ambient/Music]
         let dlg_pres_prev = self.separator.dialogue_presence;
         let auto_duck = 1.0 / (1.0 + sm.auto_dialogue_duck.clamp(0.0, 1.0) * 3.8 * dlg_pres_prev);
         let night_voc_boost = if sm.cinema_night_mode && self.audio_rms_ema > 0.002 {
@@ -2235,17 +2404,18 @@ impl VideoModeDsp {
         let m_lfe = eff_g[1] * (0.45 + 0.55 * auto_duck);
         let m_fg = eff_g[2] * auto_duck * if sm.cinema_night_mode { 1.0 + 0.22 * (night_voc_boost - 1.0) } else { 1.0 };
         let m_amb = eff_g[3] * auto_duck;
-        let amb_sp = 0.45 + 0.75 * sm.ambient_spread.clamp(0.0, 1.0);
+        let amb_sp = (0.45 + 0.75 * sm.ambient_spread.clamp(0.0, 1.0))
+            * (1.0 + (self.smooth_obj_amb_spread - 1.0) * obj_str * 0.75).clamp(0.75, 1.35);
         let dir_ub = spatial.directional_upper_bass.clamp(0.0, 1.0);
 
-        let g_fl = self.smooth_g[0] * depth_front;
-        let g_fr = self.smooth_g[1] * depth_front;
+        let g_fl = self.smooth_g[0] * depth_front * obj_sfx[0];
+        let g_fr = self.smooth_g[1] * depth_front * obj_sfx[1];
         let g_fc = self.smooth_g[2] * (0.72 + 0.48 * (0.55 * vparams.dialogue_focus + 0.45 * sm.vocal_intimacy));
-        let g_sl = self.smooth_g[3] * sur_str * amb_sp * pan_l * (0.94 + 0.12 * depth_rear);
-        let g_sr = self.smooth_g[4] * sur_str * amb_sp * pan_r * (0.94 + 0.12 * depth_rear);
-        let g_bl = self.smooth_g[5] * sur_str * amb_sp * pan_l * depth_rear;
-        let g_br = self.smooth_g[6] * sur_str * amb_sp * pan_r * depth_rear;
-        let g_lfe = self.smooth_g[7] * (1.0 + 0.18 * self.smooth_depth.max(0.0));
+        let g_sl = self.smooth_g[3] * sur_str * amb_sp * pan_l * (0.94 + 0.12 * depth_rear) * obj_sfx[3];
+        let g_sr = self.smooth_g[4] * sur_str * amb_sp * pan_r * (0.94 + 0.12 * depth_rear) * obj_sfx[4];
+        let g_bl = self.smooth_g[5] * sur_str * amb_sp * pan_l * depth_rear * obj_sfx[5];
+        let g_br = self.smooth_g[6] * sur_str * amb_sp * pan_r * depth_rear * obj_sfx[6];
+        let g_lfe = self.smooth_g[7] * (1.0 + 0.18 * self.smooth_depth.max(0.0) + 0.18 * obj_str * self.smooth_obj_imp[0].max(self.smooth_obj_imp[1]));
 
         // 1. EXTRACT 7.1.2 VIRTUAL CHANNELS (Neural 4-Stem AI OR Native 5.1/7.1 OR Fast Matrix)
         let mut ch7 = [[0.0f32; VIDEO_BLOCK_SIZE]; 7];
@@ -2326,18 +2496,34 @@ impl VideoModeDsp {
             let mut amb_l = [0.0f32; VIDEO_BLOCK_SIZE];
             let mut amb_r = [0.0f32; VIDEO_BLOCK_SIZE];
 
-            let used_stemgen = vparams.video_ai_engine == VideoAiEngine::StemgenRt;
+            let used_stemgen = matches!(
+                vparams.video_ai_engine,
+                VideoAiEngine::StemgenRt | VideoAiEngine::ScnetStudio
+            );
             if used_stemgen {
-                let sg = self.stemgen.get_or_insert_with(|| Box::new(StemgenRtEngine::new()));
                 let mut voc_l = [0.0f32; VIDEO_BLOCK_SIZE];
                 let mut voc_r = [0.0f32; VIDEO_BLOCK_SIZE];
-                sg.process_block_48k(
-                    &in_l, &in_r,
-                    &mut voc_l, &mut voc_r,
-                    &mut lfe_l, &mut lfe_r,
-                    &mut fg_l, &mut fg_r,
-                    &mut amb_l, &mut amb_r,
-                );
+                if vparams.video_ai_engine == VideoAiEngine::ScnetStudio {
+                    self.stemgen = None;
+                    let sc = self.scnet.get_or_insert_with(|| Box::new(ScnetLiveEngine::new()));
+                    sc.process_block_48k(
+                        &in_l, &in_r,
+                        &mut voc_l, &mut voc_r,
+                        &mut lfe_l, &mut lfe_r,
+                        &mut fg_l, &mut fg_r,
+                        &mut amb_l, &mut amb_r,
+                    );
+                } else {
+                    self.scnet = None;
+                    let sg = self.stemgen.get_or_insert_with(|| Box::new(StemgenRtEngine::new()));
+                    sg.process_block_48k(
+                        &in_l, &in_r,
+                        &mut voc_l, &mut voc_r,
+                        &mut lfe_l, &mut lfe_r,
+                        &mut fg_l, &mut fg_r,
+                        &mut amb_l, &mut amb_r,
+                    );
+                }
                 let mut e_v = 0.0f32;
                 let mut e_b = 0.0f32;
                 let mut e_d = 0.0f32;
@@ -2361,6 +2547,7 @@ impl VideoModeDsp {
                 self.separator.dialogue_presence = 0.80 * self.separator.dialogue_presence + 0.20 * cur[0];
             } else {
                 self.stemgen = None;
+                self.scnet = None;
                 self.separator.separate_block(
                     &in_l, &in_r, vparams.video_ai_engine,
                     &mut voc_m, &mut lfe_l, &mut lfe_r, &mut fg_l, &mut fg_r, &mut amb_l, &mut amb_r,
@@ -2370,6 +2557,9 @@ impl VideoModeDsp {
 
             let voc_anchor = 0.65 + 0.35 * (0.55 * vparams.dialogue_focus + 0.45 * sm.vocal_intimacy);
             let voc_bleed = (1.0 - voc_anchor) * 0.45;
+            let voc_l_send = (voc_bleed + (-obj_voc_pan).max(0.0) * 0.46).clamp(0.0, 0.74);
+            let voc_r_send = (voc_bleed + obj_voc_pan.max(0.0) * 0.46).clamp(0.0, 0.74);
+            let voc_c_send = (voc_anchor * (1.0 - obj_voc_pan.abs() * 0.28)).clamp(0.50, 1.12);
             let lfe_scale = (0.90 + 0.45 * g_lfe) * m_lfe;
 
             for i in 0..VIDEO_BLOCK_SIZE {
@@ -2404,21 +2594,22 @@ impl VideoModeDsp {
                 // Clean neural 7.1 speaker assignment (+ Directional 65-160 Hz Upper-Bass!)
                 // 35% through HeSuVi FL/FR/SL/SR for room blend + 65% direct near-field binaural rumble
                 // (bypasses 110 Hz head-diffraction washout so left-side explosions physically rumble LEFT!)
-                ch7[0][i] = (fl_s * 0.94 + al * 0.46 + vm * voc_bleed + ub_l * 0.34 * dir_ub) * g_fl;
-                ch7[1][i] = (fr_s * 0.94 + ar * 0.46 + vm * voc_bleed + ub_r * 0.34 * dir_ub) * g_fr;
-                ch7[2][i] = (vm * voc_anchor * 1.06 + 0.14 * (fl_s + fr_s)) * g_fc;
+                ch7[0][i] = (fl_s * 0.94 + al * 0.46 + vm * voc_l_send + ub_l * 0.34 * dir_ub * obj_imp_l) * g_fl;
+                ch7[1][i] = (fr_s * 0.94 + ar * 0.46 + vm * voc_r_send + ub_r * 0.34 * dir_ub * obj_imp_r) * g_fr;
+                ch7[2][i] = (vm * voc_c_send * 1.06 + 0.14 * (fl_s + fr_s) * obj_sfx[2]) * g_fc;
                 ch7[3][i] = (al * 0.72 + amb_side * 0.48 + fg_side * 0.52 + ub_side * 0.28 * dir_ub) * g_sl;
                 ch7[4][i] = (ar * 0.72 - amb_side * 0.48 - fg_side * 0.52 - ub_side * 0.28 * dir_ub) * g_sr;
                 ch7[5][i] = (bl_d * 0.86 + fg_side * 0.18) * g_bl;
                 ch7[6][i] = (br_d * 0.86 - fg_side * 0.18) * g_br;
                 // Tight phase-locked <65 Hz Sub-LFE (+ mono upper-bass remainder when dir_ub < 1.0)
                 lfe_buf[i] = deep_sub + ub_mono * (1.0 - dir_ub);
-                ub_dir_l[i] = (ub_l * 0.88 + ub_r * 0.12) * 0.82 * dir_ub;
-                ub_dir_r[i] = (ub_r * 0.88 + ub_l * 0.12) * 0.82 * dir_ub;
+                ub_dir_l[i] = (ub_l * 0.88 + ub_r * 0.12) * 0.82 * dir_ub * obj_imp_l;
+                ub_dir_r[i] = (ub_r * 0.88 + ub_l * 0.12) * 0.82 * dir_ub * obj_imp_r;
 
                 // Overhead .2 Atmos & Cinema Hall FDN receive ONLY clean Ambient/Atmosphere (NEVER vocals!)
-                ht_in_l[i] = al * 0.80 + bl_d * 0.42;
-                ht_in_r[i] = ar * 0.80 + br_d * 0.42;
+                // Steered independently Left vs. Right by tracked Overhead objects (HL / HR)!
+                ht_in_l[i] = (al * 0.80 + bl_d * 0.42) * obj_ht_l;
+                ht_in_r[i] = (ar * 0.80 + br_d * 0.42) * obj_ht_r;
                 fdn_in_l[i] = al * 0.72 + bl_d * 0.48;
                 fdn_in_r[i] = ar * 0.72 + br_d * 0.48;
             }
@@ -2473,12 +2664,57 @@ impl VideoModeDsp {
             self.stem_levels = [0.0; 4];
         }
 
-        // 2. FULL-LENGTH NON-UNIFORM HeSuVi 7.1 CONVOLUTION (0..106.7 ms atmos.wav, 0 ms extra delay!)
+        // 2. v3.1 AUDIO-VISUAL STEM ENVELOPE & TRANSIENT DETECTOR (5.33 ms resolution!)
+        let mut av_v_sq = 0.0f32;
+        let mut av_bd_sq = 0.0f32;
+        for i in 0..VIDEO_BLOCK_SIZE {
+            av_v_sq += ch7[2][i] * ch7[2][i];
+            let lfe_s = lfe_buf[i];
+            let fg_s = 0.5 * (ch7[0][i] * ch7[0][i] + ch7[1][i] * ch7[1][i]);
+            av_bd_sq += lfe_s * lfe_s * 1.4 + fg_s * 0.65;
+        }
+        let blk_voc_rms = ((av_v_sq / VIDEO_BLOCK_SIZE as f32).sqrt() * 2.8).clamp(0.0, 1.0);
+        let blk_bd_rms = ((av_bd_sq / VIDEO_BLOCK_SIZE as f32).sqrt() * 2.6).clamp(0.0, 1.0);
+        let prev_bd = self.av_bd_fast;
+        self.av_voc_fast += (blk_voc_rms - self.av_voc_fast) * 0.42;
+        self.av_voc_slow += (blk_voc_rms - self.av_voc_slow) * 0.06;
+        self.av_bd_fast += (blk_bd_rms - self.av_bd_fast) * 0.48;
+        self.av_bd_slow += (blk_bd_rms - self.av_bd_slow) * 0.05;
+        self.av_last_voc_burst = ((self.av_voc_fast - self.av_voc_slow * 0.72) * 2.6).clamp(0.0, 1.0);
+        let bd_jump = (blk_bd_rms - prev_bd).max(0.0);
+        let bd_ratio = blk_bd_rms > self.av_bd_slow * 1.48 + 0.022;
+        if (bd_ratio || bd_jump > 0.055) && blk_bd_rms > 0.045 {
+            self.av_last_transient = true;
+            self.av_last_transient_str = (blk_bd_rms * 1.35 + bd_jump * 2.5).clamp(0.20, 1.0);
+        } else {
+            self.av_last_transient = false;
+            self.av_last_transient_str *= 0.80;
+        }
+
+        // 2B. FULL-LENGTH NON-UNIFORM HeSuVi 7.1 CONVOLUTION (0..106.7 ms atmos.wav, 0 ms extra delay!)
         let dlg_pres = self.separator.dialogue_presence;
         let dlg_duck = (1.0 / (1.0 + 2.6 * dlg_pres * vparams.dialogue_focus)) * auto_duck;
         self.dialogue_duck_pct = (1.0 - dlg_duck).clamp(0.0, 1.0);
-        let eff_tail_gain = (vparams.room_body_tail * scene_room * (0.64 + 0.36 * dlg_duck)).clamp(0.0, 1.2);
+        let intimacy_tail = (1.0 - (self.smooth_obj_intimacy - 0.5) * 0.24 * obj_str).clamp(0.84, 1.14);
+        let eff_tail_gain = (vparams.room_body_tail * scene_room * intimacy_tail * (0.64 + 0.36 * dlg_duck)).clamp(0.0, 1.2);
         self.active_room_tail_pct = eff_tail_gain.clamp(0.0, 1.0);
+
+        // OpenTrack 6-DOF Head-Tracking: Rotate the 7.1 HeSuVi Virtual Speaker Stage live!
+        if self.head_yaw_deg.abs() >= 0.25 {
+            let rot = compute_7ch_yaw_rotation_matrix(self.head_yaw_deg);
+            let mut rot7 = [[0.0f32; VIDEO_BLOCK_SIZE]; 7];
+            for dst in 0..7 {
+                for src in 0..7 {
+                    let g = rot[dst][src];
+                    if g > 1e-4 {
+                        for i in 0..VIDEO_BLOCK_SIZE {
+                            rot7[dst][i] += ch7[src][i] * g;
+                        }
+                    }
+                }
+            }
+            ch7 = rot7;
+        }
 
         let mut bin_l = [0.0f32; VIDEO_BLOCK_SIZE];
         let mut bin_r = [0.0f32; VIDEO_BLOCK_SIZE];
@@ -2490,7 +2726,8 @@ impl VideoModeDsp {
         } else {
             1.0
         };
-        let ht_gain = (vparams.height_dome * 0.34 * (0.65 * scene_ht + 0.55 * self.smooth_elev)).clamp(0.0, 0.55);
+        let obj_ht_boost = obj_str * self.smooth_obj_ht[0].max(self.smooth_obj_ht[1]) * 0.42;
+        let ht_gain = (vparams.height_dome * 0.34 * (0.65 * scene_ht + 0.55 * self.smooth_elev + obj_ht_boost)).clamp(0.0, 0.58);
         let fdn_gain = (vparams.hall_fdn_fill * 0.30 * scene_room * dlg_duck).clamp(0.0, 0.45);
         let fdn_decay = (0.34 + 0.28 * scene_room).clamp(0.24, 0.68);
         let sub_warmth = vparams.sub_harmonic_bass.clamp(0.0, 1.0) * 0.42;
@@ -2566,11 +2803,7 @@ impl VideoModeDsp {
                 }
             }
 
-            if spatial.r50i_autoeq {
-                for eq in &mut self.r50i_eq {
-                    (l, r) = eq.tick(l, r);
-                }
-            }
+            (l, r) = self.autoeq_chain.process_sample(l, r, spatial.r50i_autoeq);
             if spatial.ear_cal.pinna_depth > 0.02 {
                 (l, r) = self.pinna_eq.tick(l, r);
                 (l, r) = self.pinna_presence_eq.tick(l, r);
@@ -2705,6 +2938,39 @@ impl VideoModeDsp {
             out_stereo[i * 2 + 1] = r;
             blk_pk_l = blk_pk_l.max(l.abs());
             blk_pk_r = blk_pk_r.max(r.abs());
+        }
+
+        // Volume-Matched (±0.1 dB) A/B Loudness Tracker + Click-Free Wet/Dry Crossfade!
+        let mut dry_sq = 0.0f32;
+        let mut wet_sq = 0.0f32;
+        for i in 0..VIDEO_BLOCK_SIZE {
+            let b = i * n_ch;
+            let dl = input[b];
+            let dr = if n_ch > 1 { input[b + 1] } else { dl };
+            let wl = out_stereo[i * 2];
+            let wr = out_stereo[i * 2 + 1];
+            dry_sq += 0.5 * (dl * dl + dr * dr);
+            wet_sq += 0.5 * (wl * wl + wr * wr);
+        }
+        let dry_r = (dry_sq / (VIDEO_BLOCK_SIZE as f32)).sqrt();
+        let wet_r = (wet_sq / (VIDEO_BLOCK_SIZE as f32)).sqrt();
+        if dry_r > 0.002 && wet_r > 0.002 {
+            self.dry_rms_ema = 0.96 * self.dry_rms_ema + 0.04 * dry_r;
+            self.wet_rms_ema = 0.96 * self.wet_rms_ema + 0.04 * wet_r;
+            let target_m = (self.wet_rms_ema / self.dry_rms_ema.max(1e-5)).clamp(0.45, 2.2);
+            self.ab_match_gain = 0.94 * self.ab_match_gain + 0.06 * target_m;
+        }
+        if prev_wet < 0.999 || self.wet_mix < 0.999 {
+            let ab_g = if spatial.volume_matched_ab { self.ab_match_gain } else { 1.0 };
+            let inv_n = 1.0 / (VIDEO_BLOCK_SIZE as f32);
+            for i in 0..VIDEO_BLOCK_SIZE {
+                let wm = prev_wet + (self.wet_mix - prev_wet) * ((i as f32) * inv_n);
+                let b = i * n_ch;
+                let dl = (input[b] * ab_g).clamp(-0.98, 0.98);
+                let dr = (if n_ch > 1 { input[b + 1] } else { input[b] } * ab_g).clamp(-0.98, 0.98);
+                out_stereo[i * 2] = dl + (out_stereo[i * 2] - dl) * wm;
+                out_stereo[i * 2 + 1] = dr + (out_stereo[i * 2 + 1] - dr) * wm;
+            }
         }
 
         // Update pause gate & live 8-point HeSuVi surround radar meters

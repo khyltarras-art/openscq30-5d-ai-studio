@@ -1,5 +1,6 @@
 # Rust build artifacts & deployed standalone binaries (published via GitHub Releases)
 rust_app/target/
+rust_app/target_msvc/
 OpenSCQ30_5D_AI_Studio.exe
 rust_app/OpenSCQ30_5D_AI_Studio.exe
 rust_app/OpenSCQ30_5D_AI_Studio.prev.exe
@@ -11,6 +12,7 @@ rust_app/OpenSCQ30_5D_AI_Studio.prev.exe
 *.lnk
 rust_bench_result.txt
 gpu_check_result.txt
+stem_export_result.txt
 
 # Legacy local prototype & external installer staging folders (root-only!)
 /build/

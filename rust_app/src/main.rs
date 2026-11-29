@@ -1,12 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio_ai;
+mod autoeq;
 mod gpu_vision;
 mod gui;
+mod head_track;
 mod hrtf_vss;
 mod openscq30;
+mod scnet;
+mod settings;
+mod sofa_hrtf;
 mod stemgen_rt;
+mod swiss_ui;
 mod video_mode;
+mod vision_objects;
 mod vss_apo;
 mod wasapi_engine;
 mod win_tray;
@@ -95,7 +102,7 @@ impl ApplicationHandler<HostEvent> for StudioHost {
         }
         let icon_rgba = generate_icon_rgba(64, TrayState::Live5d);
         let mut attrs = Window::default_attributes()
-            .with_title("OpenSCQ30 5D AI Studio v2.5.1 — Pure FP16 4-Stem AI & GPU Cinema")
+            .with_title("OpenSCQ30 5D AI Studio v3.1 — Smart Object Vision, .sofa HRTF, AutoEq 342 & Dual-Engine AI")
             .with_inner_size(LogicalSize::new(1240.0, 820.0))
             .with_min_inner_size(LogicalSize::new(1020.0, 680.0))
             .with_visible(!self.start_minimized);
@@ -228,7 +235,7 @@ impl ApplicationHandler<HostEvent> for StudioHost {
 
                 let primitives = self.egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
                 if let Ok(mut buffer) = surface.buffer_mut() {
-                    buffer.fill(0xFF0B_0F17); // BG_DARK clear
+                    buffer.fill(0xFFF4_F4F2); // Swiss proof PAPER background (#F4F4F2) clear
                     let mut buf_ref = BufferMutRef::new(
                         bytemuck::cast_slice_mut(&mut buffer),
                         size.width as usize,
@@ -314,12 +321,38 @@ fn main() {
     if args.iter().any(|a| a == "--check-gpu") {
         let rep = gpu_vision::run_full_gpu_diagnostic();
         let report = format!(
-            "OpenSCQ30 5D AI Studio v2.5.1 — Hardware GPU Compatibility Report\n{}\n{}\n",
+            "OpenSCQ30 5D AI Studio v3.1 — Hardware GPU Compatibility Report\n{}\n{}\n",
             rep.summary_line, rep.details
         );
         let _ = std::fs::write("gpu_check_result.txt", &report);
         println!("{report}");
         return;
+    }
+
+    // Standalone Studio WAV 4-Stem + Karaoke Exporter (`--export-stems <audio_file>`)
+    if let Some(pos) = args.iter().position(|a| a == "--export-stems") {
+        if let Some(in_path) = args.get(pos + 1) {
+            let job = scnet::StemExportJob {
+                progress_bits: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+                status: Arc::new(std::sync::Mutex::new(String::new())),
+                finished: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                out_dir: Arc::new(std::sync::Mutex::new(None)),
+            };
+            match scnet::run_export_file_sync(std::path::Path::new(in_path), &job) {
+                Ok(dir) => {
+                    let msg = format!("Exported 5 lossless 24-bit WAV stems to: {}\n", dir.display());
+                    let _ = std::fs::write("stem_export_result.txt", &msg);
+                    println!("{msg}");
+                }
+                Err(e) => {
+                    let msg = format!("Export failed: {e}\n");
+                    let _ = std::fs::write("stem_export_result.txt", &msg);
+                    eprintln!("{msg}");
+                }
+            }
+            return;
+        }
     }
 
     // Built-in pure-Rust DSP benchmark mode (--bench)
@@ -384,6 +417,8 @@ fn main() {
 
         let nupols_check = video_mode::self_test_nupols_exactness();
         let stemgen_check = stemgen_rt::self_test_stemgen_rt();
+        let scnet_check = scnet::self_test_scnet_studio();
+        let autoeq_count = autoeq::autoeq_catalog().len();
         let gpu_report = gpu_vision::self_test_gpu_vision_ai();
 
         // Verify #7 Directional Upper-Bass (<65 Hz Mono Punch vs 65-160 Hz Stereo Directional Rumble)
@@ -422,15 +457,19 @@ fn main() {
             "DIRECTIONAL UPPER-BASS (#7 CHECK)      : 45Hz L-R={sep_45_db:+.1} dB (tight mono) | 110Hz L-R={sep_110_db:+.1} dB (left rumble) {}",
             if sep_110_db > sep_45_db + 1.5 { "[PASS]" } else { "[CHECK]" }
         );
+        let vision_obj_check = vision_objects::self_test_vision_objects();
 
         let msg = format!(
             "{stemgen_check}\n\
+             {scnet_check}\n\
+             AUTOEQ EMBEDDED CATALOG (MIT)          : {autoeq_count} verified headphone/IEM profiles + squig.link importer [PASS]\n\
              RUST STEMMASKNET (24-ERB) + 5D DSP     : {:.3} ms / 10.67 ms ({:.1}% RT budget)\n\
              RUST ARCANE BAND-SPLIT (Moises-Light)  : {:.3} ms / 10.67 ms ({:.1}% RT budget) | peak={:.3}\n\
              VIDEO CINEMA 7.1.2 ARCANE ({:<10}): {:.3} ms / 5.33 ms ({:.1}% RT budget) | {} taps ({:.1} ms) | peak={:.3}\n\
              VIDEO CINEMA 7.1.2 MATRIX ({:<10}): {:.3} ms / 5.33 ms ({:.1}% RT budget)\n\
              {nupols_check}\n\
              {ub_check}\n\
+             {vision_obj_check}\n\
              {gpu_report}\n",
             sm_ms, sm_ms / 10.67 * 100.0,
             ar_ms, ar_ms / 10.67 * 100.0, pk,

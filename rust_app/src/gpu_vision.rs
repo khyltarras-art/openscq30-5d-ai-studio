@@ -47,6 +47,11 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 pub const GPU_W: usize = 128;
 pub const GPU_H: usize = 72;
+pub const GRID_CLASSES: usize = 5;
+/// 16x9 semantic heatmap `[class][gy][gx]` in `0.0..1.0`:
+/// `0=Person/Face, 1=Vehicle/Action, 2=Explosion/Fire, 3=Crowd, 4=UI/Text`.
+pub type GridHeatmap = [[[f32; 16]; 9]; GRID_CLASSES];
+const GRID_OUT_FLOATS: usize = GRID_CLASSES * 9 * 16; // 720 floats (2.88 KB)
 const GROUPS_X: u32 = (GPU_W as u32) / 8; // 16
 const GROUPS_Y: u32 = (GPU_H as u32) / 8; // 9
 const NUM_GROUPS: usize = (GROUPS_X * GROUPS_Y) as usize; // 144
@@ -78,6 +83,7 @@ impl GpuAccelMode {
         }
     }
 
+    #[allow(dead_code)]
     pub fn label(self) -> String {
         match self {
             Self::Off => "Off (Zero-GPU CPU)".into(),
@@ -91,10 +97,12 @@ impl GpuAccelMode {
 pub struct GpuAdapterInfo {
     pub index: u32,
     pub name: String,
+    #[allow(dead_code)]
     pub vendor_id: u32,
     pub vendor_name: &'static str,
     pub vram_mb: u64,
     pub is_discrete: bool,
+    #[allow(dead_code)]
     pub is_integrated: bool,
     pub feature_level: String,
     pub supports_compute: bool,
@@ -131,6 +139,7 @@ fn classify_gpu_vendor(vendor_id: u32, name: &str, vram_mb: u64) -> (&'static st
 pub struct GpuCheckReport {
     pub summary_line: String,
     pub details: String,
+    #[allow(dead_code)]
     pub has_working_gpu: bool,
     pub adapters: Vec<GpuAdapterInfo>,
 }
@@ -255,10 +264,266 @@ pub struct VisionInferenceOut {
     pub flow_depth: f32,      // +approaching / -receding (3D Optical Flow divergence!)
     pub flow_top_elev: f32,   // 0..1 overhead motion intensity (for 7.1.2 Atmos Height!)
     pub shimmer_hf: f32,
+    #[allow(dead_code)]
     pub edge_horiz: f32,
+    #[allow(dead_code)]
     pub edge_vert: f32,
+    #[allow(dead_code)]
     pub gpu_ms: f32,
+    #[allow(dead_code)]
     pub used_dxgi: bool,
+    pub grid_heatmap: GridHeatmap,
+    pub grid_cnn_ms: f32,
+}
+
+// ==============================================================================
+// v3.1 MICRO-CNN SEMANTIC GRID HEAD (`VisionGridNet` — ~267 KB FP16)
+// 128x72x4 (R,G,B,|dLum|) -> 64x36x24 -> 32x18x48 -> 16x9x96 -> 16x9x96 -> 16x9x5
+// Pure-Rust AVX2+FMA CPU parity + D3D11 Compute Shader 5.0 (<0.5 ms GPU!)
+// ==============================================================================
+static VISION_GRID_BIN: &[u8] = include_bytes!("../assets/vision_grid_net.bin");
+
+const GW_W1_OFF: u32 = 0;
+const GW_B1_OFF: u32 = 24 * 9 * 4;                          // 864
+const GW_W2_OFF: u32 = GW_B1_OFF + 24;                      // 888
+const GW_B2_OFF: u32 = GW_W2_OFF + 48 * 9 * 24;             // 11_256
+const GW_W3_OFF: u32 = GW_B2_OFF + 48;                      // 11_304
+const GW_B3_OFF: u32 = GW_W3_OFF + 96 * 9 * 48;             // 52_776
+const GW_W4_OFF: u32 = GW_B3_OFF + 96;                      // 52_872
+const GW_B4_OFF: u32 = GW_W4_OFF + 96 * 9 * 96;             // 135_816
+const GW_W5_OFF: u32 = GW_B4_OFF + 96;                      // 135_912
+const GW_B5_OFF: u32 = GW_W5_OFF + 5 * 96;                  // 136_392
+const GW_TOTAL_FLOATS: usize = (GW_B5_OFF + 5) as usize;    // 136_397
+
+#[inline(always)]
+fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) as u32) << 31;
+    let exp = ((h >> 10) & 0x1F) as u32;
+    let mant = (h & 0x03FF) as u32;
+    let bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e: i32 = -14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03FF;
+            sign | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | (0xFF << 23) | (mant << 13)
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(bits)
+}
+
+pub struct VisionGridWeights {
+    // Weights stored in HWC-friendly [C_out, kH*kW, C_in] for contiguous AVX2 & HLSL dot products!
+    w1: Vec<f32>, // [24, 9, 4]
+    b1: Vec<f32>, // [24]
+    w2: Vec<f32>, // [48, 9, 24]
+    b2: Vec<f32>, // [48]
+    w3: Vec<f32>, // [96, 9, 48]
+    b3: Vec<f32>, // [96]
+    w4: Vec<f32>, // [96, 9, 96]
+    b4: Vec<f32>, // [96]
+    w5: Vec<f32>, // [5, 96]
+    b5: Vec<f32>, // [5]
+    packed_gpu: Vec<f32>,
+}
+
+impl VisionGridWeights {
+    pub fn global() -> &'static Self {
+        static INST: OnceLock<VisionGridWeights> = OnceLock::new();
+        INST.get_or_init(Self::load)
+    }
+
+    fn load() -> Self {
+        let raw = VISION_GRID_BIN;
+        let valid = raw.len() >= 32 && &raw[0..8] == b"VGRD0001";
+        let mut off = 32usize;
+
+        let mut read_layer = |c_out: usize, c_in: usize, k: usize| -> (Vec<f32>, Vec<f32>) {
+            let kk = k * k;
+            let mut w = vec![0.0f32; c_out * kk * c_in];
+            let mut b = vec![0.0f32; c_out];
+            let need_w = c_out * c_in * kk * 2;
+            let need_b = c_out * 4;
+            if valid && off + need_w + need_b <= raw.len() {
+                // Input in file is PyTorch [c_out, c_in, kh, kw] FP16 -> transpose to [c_out, kh*kw, c_in] FP32
+                for oc in 0..c_out {
+                    for ic in 0..c_in {
+                        for ki in 0..kk {
+                            let h = u16::from_le_bytes([raw[off], raw[off + 1]]);
+                            off += 2;
+                            w[(oc * kk + ki) * c_in + ic] = f16_bits_to_f32(h);
+                        }
+                    }
+                }
+                for oc in 0..c_out {
+                    b[oc] = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+                    off += 4;
+                }
+            }
+            (w, b)
+        };
+
+        let (w1, b1) = read_layer(24, 4, 3);
+        let (w2, b2) = read_layer(48, 24, 3);
+        let (w3, b3) = read_layer(96, 48, 3);
+        let (w4, b4) = read_layer(96, 96, 3);
+        let (w5, b5) = read_layer(5, 96, 1);
+
+        let mut packed_gpu = Vec::with_capacity(GW_TOTAL_FLOATS);
+        packed_gpu.extend_from_slice(&w1);
+        packed_gpu.extend_from_slice(&b1);
+        packed_gpu.extend_from_slice(&w2);
+        packed_gpu.extend_from_slice(&b2);
+        packed_gpu.extend_from_slice(&w3);
+        packed_gpu.extend_from_slice(&b3);
+        packed_gpu.extend_from_slice(&w4);
+        packed_gpu.extend_from_slice(&b4);
+        packed_gpu.extend_from_slice(&w5);
+        packed_gpu.extend_from_slice(&b5);
+        debug_assert_eq!(packed_gpu.len(), GW_TOTAL_FLOATS);
+
+        Self { w1, b1, w2, b2, w3, b3, w4, b4, w5, b5, packed_gpu }
+    }
+
+    pub fn pack_for_gpu(&self) -> &[f32] {
+        &self.packed_gpu
+    }
+
+    /// Pure-Rust AVX2+FMA CPU inference producing exact parity with D3D11 Compute Shader 5.0!
+    pub fn infer_cpu(
+        &self,
+        x0_hwc: &[f32],
+        buf_a: &mut [f32],
+        buf_b: &mut [f32],
+    ) -> GridHeatmap {
+        // Stage 1: [72, 128, 4] -> [36, 64, 24] (3x3, s=2, p=1, ReLU)
+        conv3x3_hwc_cpu(x0_hwc, 128, 72, 4, &self.w1, &self.b1, 24, 2, buf_a);
+        // Stage 2: [36, 64, 24] -> [18, 32, 48] (3x3, s=2, p=1, ReLU)
+        conv3x3_hwc_cpu(buf_a, 64, 36, 24, &self.w2, &self.b2, 48, 2, buf_b);
+        // Stage 3: [18, 32, 48] -> [9, 16, 96] (3x3, s=2, p=1, ReLU)
+        conv3x3_hwc_cpu(buf_b, 32, 18, 48, &self.w3, &self.b3, 96, 2, buf_a);
+        // Stage 4: [9, 16, 96] -> [9, 16, 96] (3x3, s=1, p=1, ReLU)
+        conv3x3_hwc_cpu(buf_a, 16, 9, 96, &self.w4, &self.b4, 96, 1, buf_b);
+        // Stage 5: [9, 16, 96] -> [5, 9, 16] (1x1 + Sigmoid)
+        let mut out: GridHeatmap = [[[0.0; 16]; 9]; GRID_CLASSES];
+        for oy in 0..9 {
+            for ox in 0..16 {
+                let in_sl = &buf_b[(oy * 16 + ox) * 96..(oy * 16 + ox + 1) * 96];
+                for oc in 0..GRID_CLASSES {
+                    let w_sl = &self.w5[oc * 96..(oc + 1) * 96];
+                    let acc = self.b5[oc] + dot_f32_simd(in_sl, w_sl);
+                    out[oc][oy][ox] = 1.0 / (1.0 + (-acc).exp());
+                }
+            }
+        }
+        out
+    }
+}
+
+#[inline(always)]
+fn dot_f32_simd(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if a.len() >= 8 && std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            return unsafe { dot_f32_avx2_fma(a, b) };
+        }
+    }
+    let mut sum = 0.0f32;
+    for i in 0..a.len() {
+        sum += a[i] * b[i];
+    }
+    sum
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_f32_avx2_fma(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = a.len();
+    let mut acc = _mm256_setzero_ps();
+    let mut i = 0usize;
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    while i + 8 <= n {
+        let va = _mm256_loadu_ps(pa.add(i));
+        let vb = _mm256_loadu_ps(pb.add(i));
+        acc = _mm256_fmadd_ps(va, vb, acc);
+        i += 8;
+    }
+    let hi = _mm256_extractf128_ps(acc, 1);
+    let lo = _mm256_castps256_ps128(acc);
+    let s4 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(s4);
+    let s2 = _mm_add_ps(s4, shuf);
+    let s1 = _mm_add_ss(s2, _mm_movehl_ps(s2, s2));
+    let mut sum = _mm_cvtss_f32(s1);
+    while i < n {
+        sum += *pa.add(i) * *pb.add(i);
+        i += 1;
+    }
+    sum
+}
+
+fn conv3x3_hwc_cpu(
+    inp: &[f32],
+    in_w: usize,
+    in_h: usize,
+    c_in: usize,
+    w: &[f32],
+    b: &[f32],
+    c_out: usize,
+    stride: usize,
+    out: &mut [f32],
+) {
+    let out_w = (in_w + stride - 1) / stride;
+    let out_h = (in_h + stride - 1) / stride;
+    let w_stride_oc = 9 * c_in;
+    for oy in 0..out_h {
+        let iy0 = (oy * stride) as isize - 1;
+        for ox in 0..out_w {
+            let ix0 = (ox * stride) as isize - 1;
+            let out_base = (oy * out_w + ox) * c_out;
+            // Pre-gather valid 3x3 input slice offsets for this output pixel
+            let mut valid = [0usize; 9];
+            let mut k_ids = [0usize; 9];
+            let mut nv = 0usize;
+            for ky in 0..3isize {
+                let iy = iy0 + ky;
+                if iy < 0 || iy >= in_h as isize {
+                    continue;
+                }
+                let row = (iy as usize) * in_w;
+                for kx in 0..3isize {
+                    let ix = ix0 + kx;
+                    if ix < 0 || ix >= in_w as isize {
+                        continue;
+                    }
+                    valid[nv] = (row + ix as usize) * c_in;
+                    k_ids[nv] = (ky * 3 + kx) as usize;
+                    nv += 1;
+                }
+            }
+            for oc in 0..c_out {
+                let mut acc = b[oc];
+                let w_oc = oc * w_stride_oc;
+                for vi in 0..nv {
+                    let in_off = valid[vi];
+                    let w_off = w_oc + k_ids[vi] * c_in;
+                    acc += dot_f32_simd(&inp[in_off..in_off + c_in], &w[w_off..w_off + c_in]);
+                }
+                out[out_base + oc] = if acc > 0.0 { acc } else { 0.0 };
+            }
+        }
+    }
 }
 
 // ==============================================================================
@@ -841,6 +1106,140 @@ struct FlowCbData {
     pad0: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GridConvCbData {
+    in_w: u32,
+    in_h: u32,
+    out_w: u32,
+    out_h: u32,
+    c_in: u32,
+    c_out: u32,
+    stride: u32,
+    has_prev: u32,
+    w_off: u32,
+    b_off: u32,
+    pad0: u32,
+    pad1: u32,
+}
+
+const HLSL_GRID_CNN: &str = r#"
+Texture2D<float4> CurrTex : register(t0);
+Texture2D<float4> PrevTex : register(t1);
+StructuredBuffer<float> GridWeights : register(t2);
+StructuredBuffer<float> InBuf : register(t0);
+StructuredBuffer<float> GridWeights1 : register(t1);
+RWStructuredBuffer<float> OutBuf : register(u0);
+
+cbuffer GridConvCB : register(b0) {
+    uint in_w;
+    uint in_h;
+    uint out_w;
+    uint out_h;
+    uint c_in;
+    uint c_out;
+    uint stride;
+    uint has_prev;
+    uint w_off;
+    uint b_off;
+    uint pad0;
+    uint pad1;
+};
+
+float grid_luma(float3 rgb) {
+    return 0.2126f * rgb.r + 0.7152f * rgb.g + 0.0722f * rgb.b;
+}
+
+[numthreads(8, 8, 1)]
+void CS_GridConv1(uint3 dtid : SV_DispatchThreadID) {
+    uint ox = dtid.x;
+    uint oy = dtid.y;
+    uint oc = dtid.z;
+    if (ox >= out_w || oy >= out_h || oc >= c_out) return;
+
+    float acc = GridWeights[b_off + oc];
+    int ix0 = (int)(ox * stride) - 1;
+    int iy0 = (int)(oy * stride) - 1;
+
+    [unroll]
+    for (int ky = 0; ky < 3; ++ky) {
+        int iy = iy0 + ky;
+        if (iy < 0 || iy >= (int)in_h) continue;
+        [unroll]
+        for (int kx = 0; kx < 3; ++kx) {
+            int ix = ix0 + kx;
+            if (ix < 0 || ix >= (int)in_w) continue;
+            float3 rgb = CurrTex.Load(int3(ix, iy, 0)).rgb;
+            float mot = 0.0f;
+            if (has_prev != 0) {
+                float l0 = grid_luma(rgb);
+                float l1 = grid_luma(PrevTex.Load(int3(ix, iy, 0)).rgb);
+                mot = abs(l0 - l1);
+            }
+            uint wb = w_off + (oc * 9 + (uint)(ky * 3 + kx)) * 4;
+            acc += rgb.r * GridWeights[wb]
+                 + rgb.g * GridWeights[wb + 1]
+                 + rgb.b * GridWeights[wb + 2]
+                 + mot   * GridWeights[wb + 3];
+        }
+    }
+    OutBuf[(oy * out_w + ox) * c_out + oc] = max(acc, 0.0f);
+}
+
+[numthreads(8, 4, 4)]
+void CS_GridConv(uint3 dtid : SV_DispatchThreadID) {
+    uint ox = dtid.x;
+    uint oy = dtid.y;
+    uint oc = dtid.z;
+    if (ox >= out_w || oy >= out_h || oc >= c_out) return;
+
+    float acc = GridWeights1[b_off + oc];
+    int ix0 = (int)(ox * stride) - 1;
+    int iy0 = (int)(oy * stride) - 1;
+
+    [unroll]
+    for (int ky = 0; ky < 3; ++ky) {
+        int iy = iy0 + ky;
+        if (iy < 0 || iy >= (int)in_h) continue;
+        [unroll]
+        for (int kx = 0; kx < 3; ++kx) {
+            int ix = ix0 + kx;
+            if (ix < 0 || ix >= (int)in_w) continue;
+            uint ib = ((uint)iy * in_w + (uint)ix) * c_in;
+            uint wb = w_off + (oc * 9 + (uint)(ky * 3 + kx)) * c_in;
+            [loop]
+            for (uint ic = 0; ic < c_in; ic += 4) {
+                acc += InBuf[ib + ic]     * GridWeights1[wb + ic]
+                     + InBuf[ib + ic + 1] * GridWeights1[wb + ic + 1]
+                     + InBuf[ib + ic + 2] * GridWeights1[wb + ic + 2]
+                     + InBuf[ib + ic + 3] * GridWeights1[wb + ic + 3];
+            }
+        }
+    }
+    OutBuf[(oy * out_w + ox) * c_out + oc] = max(acc, 0.0f);
+}
+
+[numthreads(16, 9, 1)]
+void CS_GridHead(uint3 dtid : SV_DispatchThreadID) {
+    uint ox = dtid.x;
+    uint oy = dtid.y;
+    uint oc = dtid.z;
+    if (ox >= 16 || oy >= 9 || oc >= 5) return;
+
+    uint ib = (oy * 16 + ox) * 96;
+    uint wb = w_off + oc * 96;
+    float acc = GridWeights1[b_off + oc];
+    [loop]
+    for (uint ic = 0; ic < 96; ic += 4) {
+        acc += InBuf[ib + ic]     * GridWeights1[wb + ic]
+             + InBuf[ib + ic + 1] * GridWeights1[wb + ic + 1]
+             + InBuf[ib + ic + 2] * GridWeights1[wb + ic + 2]
+             + InBuf[ib + ic + 3] * GridWeights1[wb + ic + 3];
+    }
+    OutBuf[oc * 144 + oy * 16 + ox] = 1.0f / (1.0f + exp(-acc));
+}
+"#;
+
 /// Optional Zero-Copy DXGI Desktop Duplication capturer (lives on the display-owning GPU, e.g. Intel UHD 630).
 struct DxgiCaptureRig {
     dev: ID3D11Device,
@@ -1010,6 +1409,18 @@ impl DxgiCaptureRig {
 /// IMPORTANT: All COM resources MUST live in `res` and drop BEFORE `_libs` (`FreeLibrary`)!
 struct GpuComResources {
     dxgi_cap: Option<DxgiCaptureRig>,
+    grid_out_stage: ID3D11Buffer,
+    grid_out_uav: ID3D11UnorderedAccessView,
+    grid_out_buf: ID3D11Buffer,
+    grid_b_srv: ID3D11ShaderResourceView,
+    grid_b_uav: ID3D11UnorderedAccessView,
+    grid_a_srv: ID3D11ShaderResourceView,
+    grid_a_uav: ID3D11UnorderedAccessView,
+    grid_w_srv: ID3D11ShaderResourceView,
+    grid_cb: ID3D11Buffer,
+    cs_grid_head: ID3D11ComputeShader,
+    cs_grid_conv: ID3D11ComputeShader,
+    cs_grid_c1: ID3D11ComputeShader,
     out_stage: ID3D11Buffer,
     out_uav: ID3D11UnorderedAccessView,
     out_buf: ID3D11Buffer,
@@ -1100,9 +1511,12 @@ impl GpuVisionEngine {
             .ok_or("No hardware D3D11 GPU adapter found")?;
             let (dev, ctx, _fl) = libs.create_device_on_adapter(&adapter)?;
 
-            // Compile both HLSL 5.0 Compute Shaders on this GPU!
+            // Compile both HLSL 5.0 Compute Shaders + v3.1 VisionGridNet Micro-CNN Shaders on this GPU!
             let bc_flow = libs.compile_cs(HLSL_VISION_AI, "CS_OpticalFlowFeatures")?;
             let bc_net = libs.compile_cs(HLSL_VISION_AI, "CS_ReduceAndVideoSpaceNet")?;
+            let bc_gc1 = libs.compile_cs(HLSL_GRID_CNN, "CS_GridConv1")?;
+            let bc_gcv = libs.compile_cs(HLSL_GRID_CNN, "CS_GridConv")?;
+            let bc_ghd = libs.compile_cs(HLSL_GRID_CNN, "CS_GridHead")?;
             let mut cs_flow_opt = None;
             dev.CreateComputeShader(&bc_flow, None, Some(&mut cs_flow_opt))
                 .map_err(|e| format!("CreateComputeShader flow: {e}"))?;
@@ -1111,8 +1525,20 @@ impl GpuVisionEngine {
             dev.CreateComputeShader(&bc_net, None, Some(&mut cs_net_opt))
                 .map_err(|e| format!("CreateComputeShader net: {e}"))?;
             let cs_net = cs_net_opt.ok_or("cs_net null")?;
+            let mut cs_gc1_opt = None;
+            dev.CreateComputeShader(&bc_gc1, None, Some(&mut cs_gc1_opt))
+                .map_err(|e| format!("CreateComputeShader grid_c1: {e}"))?;
+            let cs_grid_c1 = cs_gc1_opt.ok_or("cs_grid_c1 null")?;
+            let mut cs_gcv_opt = None;
+            dev.CreateComputeShader(&bc_gcv, None, Some(&mut cs_gcv_opt))
+                .map_err(|e| format!("CreateComputeShader grid_conv: {e}"))?;
+            let cs_grid_conv = cs_gcv_opt.ok_or("cs_grid_conv null")?;
+            let mut cs_ghd_opt = None;
+            dev.CreateComputeShader(&bc_ghd, None, Some(&mut cs_ghd_opt))
+                .map_err(|e| format!("CreateComputeShader grid_head: {e}"))?;
+            let cs_grid_head = cs_ghd_opt.ok_or("cs_grid_head null")?;
 
-            // Constant buffer for FlowCB
+            // Constant buffers for FlowCB + GridConvCB
             let cb_desc = D3D11_BUFFER_DESC {
                 ByteWidth: std::mem::size_of::<FlowCbData>() as u32,
                 Usage: D3D11_USAGE_DYNAMIC,
@@ -1124,6 +1550,18 @@ impl GpuVisionEngine {
             dev.CreateBuffer(&cb_desc, None, Some(&mut cb_opt))
                 .map_err(|e| format!("CreateBuffer flow_cb: {e}"))?;
             let flow_cb = cb_opt.ok_or("flow_cb null")?;
+
+            let gcb_desc = D3D11_BUFFER_DESC {
+                ByteWidth: std::mem::size_of::<GridConvCbData>() as u32,
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                ..Default::default()
+            };
+            let mut gcb_opt = None;
+            dev.CreateBuffer(&gcb_desc, None, Some(&mut gcb_opt))
+                .map_err(|e| format!("CreateBuffer grid_cb: {e}"))?;
+            let grid_cb = gcb_opt.ok_or("grid_cb null")?;
 
             // Double-buffered 128x72 RGBA8 textures (current + previous frame -> zero copy swap!)
             let tdesc = D3D11_TEXTURE2D_DESC {
@@ -1220,7 +1658,14 @@ impl GpuVisionEngine {
             let (_w_buf, weights_srv_o, _) = make_struct_buf(packed_w.len(), Some(&packed_w), false, true)?;
             let (out_buf, _, out_uav_o) = make_struct_buf(OUT_FLOATS, None, true, false)?;
 
-            // Tiny 160-byte staging readback buffer
+            // v3.1 VisionGridNet Micro-CNN StructuredBuffers (<0.9 MB total VRAM!)
+            let grid_w_packed = VisionGridWeights::global().pack_for_gpu();
+            let (_gw_buf, grid_w_srv_o, _) = make_struct_buf(grid_w_packed.len(), Some(grid_w_packed), false, true)?;
+            let (_ga_buf, grid_a_srv_o, grid_a_uav_o) = make_struct_buf(36 * 64 * 24, None, true, true)?; // 55,296 floats
+            let (_gb_buf, grid_b_srv_o, grid_b_uav_o) = make_struct_buf(18 * 32 * 48, None, true, true)?; // 27,648 floats
+            let (grid_out_buf, _, grid_out_uav_o) = make_struct_buf(GRID_OUT_FLOATS, None, true, false)?; // 720 floats
+
+            // Tiny 160-byte staging readback buffer + 2.88 KB Grid CNN staging buffer
             let st_desc = D3D11_BUFFER_DESC {
                 ByteWidth: (OUT_FLOATS * 4) as u32,
                 Usage: D3D11_USAGE_STAGING,
@@ -1232,6 +1677,18 @@ impl GpuVisionEngine {
             dev.CreateBuffer(&st_desc, None, Some(&mut st_opt))
                 .map_err(|e| format!("CreateBuffer stage: {e}"))?;
             let out_stage = st_opt.ok_or("out_stage null")?;
+
+            let gst_desc = D3D11_BUFFER_DESC {
+                ByteWidth: (GRID_OUT_FLOATS * 4) as u32,
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..Default::default()
+            };
+            let mut gst_opt = None;
+            dev.CreateBuffer(&gst_desc, None, Some(&mut gst_opt))
+                .map_err(|e| format!("CreateBuffer grid_stage: {e}"))?;
+            let grid_out_stage = gst_opt.ok_or("grid_out_stage null")?;
 
             // Optional Zero-Copy DXGI Desktop Duplication on display-owning adapter (auto fallback if unavailable)
             let (dxgi_cap, dxgi_note) = match DxgiCaptureRig::try_create(libs, &factory) {
@@ -1250,6 +1707,18 @@ impl GpuVisionEngine {
                 dxgi_rgba: vec![0u8; GPU_W * GPU_H * 4],
                 res: Some(GpuComResources {
                     dxgi_cap,
+                    grid_out_stage,
+                    grid_out_uav: grid_out_uav_o.ok_or("grid_out_uav null")?,
+                    grid_out_buf,
+                    grid_b_srv: grid_b_srv_o.ok_or("grid_b_srv null")?,
+                    grid_b_uav: grid_b_uav_o.ok_or("grid_b_uav null")?,
+                    grid_a_srv: grid_a_srv_o.ok_or("grid_a_srv null")?,
+                    grid_a_uav: grid_a_uav_o.ok_or("grid_a_uav null")?,
+                    grid_w_srv: grid_w_srv_o.ok_or("grid_w_srv null")?,
+                    grid_cb,
+                    cs_grid_head,
+                    cs_grid_conv,
+                    cs_grid_c1,
                     out_stage,
                     out_uav: out_uav_o.ok_or("out_uav null")?,
                     out_buf,
@@ -1346,13 +1815,118 @@ impl GpuVisionEngine {
             r.ctx.CSSetUnorderedAccessViews(0, 1, Some(null_uav.as_ptr()), None);
             r.ctx.CSSetShaderResources(0, Some(&null_srv2));
 
-            // Read back ONLY 160 bytes (40 floats)!
+            // Read back ONLY 160 bytes (40 floats) for VideoSpaceNet!
             r.ctx.CopyResource(&r.out_stage, &r.out_buf);
             let mut out_arr = [0.0f32; OUT_FLOATS];
             let mut rmap = D3D11_MAPPED_SUBRESOURCE::default();
             if r.ctx.Map(&r.out_stage, 0, D3D11_MAP_READ, 0, Some(&mut rmap)).is_ok() {
                 std::ptr::copy_nonoverlapping(rmap.pData as *const f32, out_arr.as_mut_ptr(), OUT_FLOATS);
                 r.ctx.Unmap(&r.out_stage, 0);
+            }
+
+            // PASS 3..7: v3.1 VisionGridNet Micro-CNN (128x72x4 -> 16x9x5 semantic heatmap on GPU!)
+            let t_grid = Instant::now();
+            let null_srv3: [Option<ID3D11ShaderResourceView>; 3] = [None, None, None];
+            let write_gcb = |cb: GridConvCbData| {
+                let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                if r.ctx.Map(&r.grid_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m)).is_ok() {
+                    std::ptr::copy_nonoverlapping(&cb, m.pData as *mut GridConvCbData, 1);
+                    r.ctx.Unmap(&r.grid_cb, 0);
+                }
+            };
+            let gcb_arr = [Some(r.grid_cb.clone())];
+            r.ctx.CSSetConstantBuffers(0, Some(&gcb_arr));
+
+            // Stage 1: Conv1 (4 -> 24, 3x3, s=2) CurrTex + PrevTex -> GridBufA [36x64x24]
+            write_gcb(GridConvCbData {
+                in_w: GPU_W as u32, in_h: GPU_H as u32, out_w: 64, out_h: 36,
+                c_in: 4, c_out: 24, stride: 2, has_prev: if self.has_prev { 1 } else { 0 },
+                w_off: GW_W1_OFF, b_off: GW_B1_OFF, pad0: 0, pad1: 0,
+            });
+            let g1_srvs = [Some(r.frame_srv[cur].clone()), Some(r.frame_srv[prev].clone()), Some(r.grid_w_srv.clone())];
+            let g1_uavs = [Some(r.grid_a_uav.clone())];
+            r.ctx.CSSetShader(&r.cs_grid_c1, None);
+            r.ctx.CSSetShaderResources(0, Some(&g1_srvs));
+            r.ctx.CSSetUnorderedAccessViews(0, 1, Some(g1_uavs.as_ptr()), None);
+            r.ctx.Dispatch(8, 5, 24);
+            r.ctx.CSSetUnorderedAccessViews(0, 1, Some(null_uav.as_ptr()), None);
+            r.ctx.CSSetShaderResources(0, Some(&null_srv3));
+
+            // Stage 2: Conv2 (24 -> 48, 3x3, s=2) GridBufA -> GridBufB [18x32x48]
+            write_gcb(GridConvCbData {
+                in_w: 64, in_h: 36, out_w: 32, out_h: 18,
+                c_in: 24, c_out: 48, stride: 2, has_prev: 0,
+                w_off: GW_W2_OFF, b_off: GW_B2_OFF, pad0: 0, pad1: 0,
+            });
+            let g2_srvs = [Some(r.grid_a_srv.clone()), Some(r.grid_w_srv.clone())];
+            let g2_uavs = [Some(r.grid_b_uav.clone())];
+            r.ctx.CSSetShader(&r.cs_grid_conv, None);
+            r.ctx.CSSetShaderResources(0, Some(&g2_srvs));
+            r.ctx.CSSetUnorderedAccessViews(0, 1, Some(g2_uavs.as_ptr()), None);
+            r.ctx.Dispatch(4, 5, 12);
+            r.ctx.CSSetUnorderedAccessViews(0, 1, Some(null_uav.as_ptr()), None);
+            r.ctx.CSSetShaderResources(0, Some(&null_srv2));
+
+            // Stage 3: Conv3 (48 -> 96, 3x3, s=2) GridBufB -> GridBufA [9x16x96]
+            write_gcb(GridConvCbData {
+                in_w: 32, in_h: 18, out_w: 16, out_h: 9,
+                c_in: 48, c_out: 96, stride: 2, has_prev: 0,
+                w_off: GW_W3_OFF, b_off: GW_B3_OFF, pad0: 0, pad1: 0,
+            });
+            let g3_srvs = [Some(r.grid_b_srv.clone()), Some(r.grid_w_srv.clone())];
+            let g3_uavs = [Some(r.grid_a_uav.clone())];
+            r.ctx.CSSetShaderResources(0, Some(&g3_srvs));
+            r.ctx.CSSetUnorderedAccessViews(0, 1, Some(g3_uavs.as_ptr()), None);
+            r.ctx.Dispatch(2, 3, 24);
+            r.ctx.CSSetUnorderedAccessViews(0, 1, Some(null_uav.as_ptr()), None);
+            r.ctx.CSSetShaderResources(0, Some(&null_srv2));
+
+            // Stage 4: Conv4 (96 -> 96, 3x3, s=1) GridBufA -> GridBufB [9x16x96]
+            write_gcb(GridConvCbData {
+                in_w: 16, in_h: 9, out_w: 16, out_h: 9,
+                c_in: 96, c_out: 96, stride: 1, has_prev: 0,
+                w_off: GW_W4_OFF, b_off: GW_B4_OFF, pad0: 0, pad1: 0,
+            });
+            let g4_srvs = [Some(r.grid_a_srv.clone()), Some(r.grid_w_srv.clone())];
+            let g4_uavs = [Some(r.grid_b_uav.clone())];
+            r.ctx.CSSetShaderResources(0, Some(&g4_srvs));
+            r.ctx.CSSetUnorderedAccessViews(0, 1, Some(g4_uavs.as_ptr()), None);
+            r.ctx.Dispatch(2, 3, 24);
+            r.ctx.CSSetUnorderedAccessViews(0, 1, Some(null_uav.as_ptr()), None);
+            r.ctx.CSSetShaderResources(0, Some(&null_srv2));
+
+            // Stage 5: Head (96 -> 5, 1x1 + Sigmoid) GridBufB -> GridOut [5x9x16]
+            write_gcb(GridConvCbData {
+                in_w: 16, in_h: 9, out_w: 16, out_h: 9,
+                c_in: 96, c_out: 5, stride: 1, has_prev: 0,
+                w_off: GW_W5_OFF, b_off: GW_B5_OFF, pad0: 0, pad1: 0,
+            });
+            let g5_srvs = [Some(r.grid_b_srv.clone()), Some(r.grid_w_srv.clone())];
+            let g5_uavs = [Some(r.grid_out_uav.clone())];
+            r.ctx.CSSetShader(&r.cs_grid_head, None);
+            r.ctx.CSSetShaderResources(0, Some(&g5_srvs));
+            r.ctx.CSSetUnorderedAccessViews(0, 1, Some(g5_uavs.as_ptr()), None);
+            r.ctx.Dispatch(1, 1, 5);
+            r.ctx.CSSetUnorderedAccessViews(0, 1, Some(null_uav.as_ptr()), None);
+            r.ctx.CSSetShaderResources(0, Some(&null_srv2));
+
+            // Read back 2.88 KB (720 floats) semantic heatmap
+            r.ctx.CopyResource(&r.grid_out_stage, &r.grid_out_buf);
+            let mut grid_flat = [0.0f32; GRID_OUT_FLOATS];
+            let mut gmap = D3D11_MAPPED_SUBRESOURCE::default();
+            if r.ctx.Map(&r.grid_out_stage, 0, D3D11_MAP_READ, 0, Some(&mut gmap)).is_ok() {
+                std::ptr::copy_nonoverlapping(gmap.pData as *const f32, grid_flat.as_mut_ptr(), GRID_OUT_FLOATS);
+                r.ctx.Unmap(&r.grid_out_stage, 0);
+            }
+            let grid_cnn_ms = t_grid.elapsed().as_secs_f32() * 1000.0;
+
+            let mut grid_heatmap: GridHeatmap = [[[0.0; 16]; 9]; GRID_CLASSES];
+            for c in 0..GRID_CLASSES {
+                for gy in 0..9 {
+                    for gx in 0..16 {
+                        grid_heatmap[c][gy][gx] = grid_flat[c * 144 + gy * 16 + gx].clamp(0.0, 1.0);
+                    }
+                }
             }
 
             self.cur_slot = prev;
@@ -1378,6 +1952,8 @@ impl GpuVisionEngine {
                 edge_vert: out_arr[18].clamp(0.0, 1.0),
                 gpu_ms: t0.elapsed().as_secs_f32() * 1000.0,
                 used_dxgi,
+                grid_heatmap,
+                grid_cnn_ms,
             }
         }
     }
@@ -1416,27 +1992,48 @@ pub struct CpuVisionEngine {
     prev_luma: Vec<f32>,
     has_prev: bool,
     weights: VideoSpaceWeights,
+    grid_x0: Vec<f32>,
+    grid_a: Vec<f32>,
+    grid_b: Vec<f32>,
 }
 
 impl CpuVisionEngine {
     pub fn new(w: usize, h: usize, weights: VideoSpaceWeights) -> Self {
-        Self { w, h, prev_luma: vec![0.0; w * h], has_prev: false, weights }
+        Self {
+            w,
+            h,
+            prev_luma: vec![0.0; w * h],
+            has_prev: false,
+            weights,
+            grid_x0: vec![0.0; GPU_W * GPU_H * 4],
+            grid_a: vec![0.0; 36 * 64 * 24],
+            grid_b: vec![0.0; 18 * 32 * 48],
+        }
     }
 
-    /// Runs the EXACT same 24-dim feature + optical flow + `VideoSpaceNet` algorithm on CPU!
+    /// Runs the EXACT same 24-dim feature + optical flow + `VideoSpaceNet` + `VisionGridNet` (AVX2+FMA) on CPU!
     /// Accepts RGBA8 (when `is_bgra == false`) or BGRA8 (GDI DIBSection, `is_bgra == true`).
     pub fn process_frame(&mut self, pixels: &[u8], is_bgra: bool) -> VisionInferenceOut {
         let t0 = Instant::now();
         let (w, h) = (self.w, self.h);
         let n_tot = (w * h) as f32;
         let mut luma_buf = vec![0.0f32; w * h];
+        let do_grid = w == GPU_W && h == GPU_H;
         for i in 0..(w * h) {
             let (r, g, b) = if is_bgra {
                 (pixels[i * 4 + 2] as f32 / 255.0, pixels[i * 4 + 1] as f32 / 255.0, pixels[i * 4] as f32 / 255.0)
             } else {
                 (pixels[i * 4] as f32 / 255.0, pixels[i * 4 + 1] as f32 / 255.0, pixels[i * 4 + 2] as f32 / 255.0)
             };
-            luma_buf[i] = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            luma_buf[i] = lum;
+            if do_grid {
+                let b4 = i * 4;
+                self.grid_x0[b4] = r;
+                self.grid_x0[b4 + 1] = g;
+                self.grid_x0[b4 + 2] = b;
+                self.grid_x0[b4 + 3] = if self.has_prev { (lum - self.prev_luma[i]).abs() } else { 0.0 };
+            }
         }
 
         let mut s = [0.0f32; 26];
@@ -1544,6 +2141,13 @@ impl CpuVisionEngine {
             motion_mag, flow_lr.abs(), flow_depth.abs(), flow_top_elev,
         ];
         let probs = self.weights.infer_cpu(&feat);
+        let t_grid = Instant::now();
+        let grid_heatmap = if do_grid {
+            VisionGridWeights::global().infer_cpu(&self.grid_x0, &mut self.grid_a, &mut self.grid_b)
+        } else {
+            [[[0.0; 16]; 9]; GRID_CLASSES]
+        };
+        let grid_cnn_ms = t_grid.elapsed().as_secs_f32() * 1000.0;
 
         VisionInferenceOut {
             probs,
@@ -1563,6 +2167,8 @@ impl CpuVisionEngine {
             edge_vert: edge_v,
             gpu_ms: t0.elapsed().as_secs_f32() * 1000.0,
             used_dxgi: false,
+            grid_heatmap,
+            grid_cnn_ms,
         }
     }
 }
@@ -1619,17 +2225,22 @@ pub fn run_full_gpu_diagnostic() -> GpuCheckReport {
     let mut cpu = CpuVisionEngine::new(GPU_W, GPU_H, weights.clone());
     let mut cpu_pass = 0usize;
     let mut cpu_ms_acc = 0.0f32;
+    let mut cpu_grid_ms_acc = 0.0f32;
+    let mut cpu_grids: Vec<GridHeatmap> = Vec::with_capacity(8);
     for (_name, exp, f0, f1) in &tests {
         cpu.has_prev = false;
         let _ = cpu.process_frame(f0, false);
         let out = cpu.process_frame(f1, false);
         cpu_ms_acc += out.gpu_ms;
+        cpu_grid_ms_acc += out.grid_cnn_ms;
+        cpu_grids.push(out.grid_heatmap);
         let dom = out.probs.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i).unwrap_or(0);
         if dom == *exp { cpu_pass += 1; }
     }
     let cpu_avg_ms = cpu_ms_acc / 8.0;
+    let cpu_grid_avg_ms = cpu_grid_ms_acc / 8.0;
     lines.push(format!(
-        "VIDEOSPACENET CPU (Zero-GPU Fallback)  : {cpu_pass}/8 verified | {cpu_avg_ms:.3} ms/frame | 0 MB VRAM"
+        "VIDEOSPACENET CPU (Zero-GPU Fallback)  : {cpu_pass}/8 verified | {cpu_avg_ms:.3} ms/frame (GridCNN AVX2={cpu_grid_avg_ms:.2} ms) | 0 MB VRAM"
     ));
 
     // 2. Dynamically Test EVERY Real Hardware GPU Detected on THIS Machine!
@@ -1644,22 +2255,34 @@ pub fn run_full_gpu_diagnostic() -> GpuCheckReport {
                     let _ = gpu.process_rgba128(&tests[0].2, false);
                     let mut g_pass = 0usize;
                     let mut g_ms = 0.0f32;
+                    let mut g_cnn_ms = 0.0f32;
+                    let mut max_grid_err = 0.0f32;
                     let mut misses = Vec::new();
-                    for (name, exp, f0, f1) in &tests {
+                    for (ti, (name, exp, f0, f1)) in tests.iter().enumerate() {
                         gpu.has_prev = false;
                         let _ = gpu.process_rgba128(f0, false);
                         let out = gpu.process_rgba128(f1, false);
                         g_ms += out.gpu_ms;
+                        g_cnn_ms += out.grid_cnn_ms;
+                        for c in 0..GRID_CLASSES {
+                            for gy in 0..9 {
+                                for gx in 0..16 {
+                                    let d = (out.grid_heatmap[c][gy][gx] - cpu_grids[ti][c][gy][gx]).abs();
+                                    if d > max_grid_err { max_grid_err = d; }
+                                }
+                            }
+                        }
                         let dom = out.probs.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i).unwrap_or(0);
                         if dom == *exp { g_pass += 1; } else { misses.push(format!("{name}->cls{dom}")); }
                     }
                     let avg_ms = g_ms / 8.0;
+                    let avg_cnn_ms = g_cnn_ms / 8.0;
                     let miss_s = if misses.is_empty() { String::new() } else { format!(" misses={misses:?}") };
-                    if g_pass == 8 {
-                        passing_gpus.push(format!("{} ({:.2} ms)", ad.name, avg_ms));
+                    if g_pass == 8 && max_grid_err < 1e-3 {
+                        passing_gpus.push(format!("{} ({:.2} ms, CNN {:.2} ms)", ad.name, avg_ms, avg_cnn_ms));
                     }
                     lines.push(format!(
-                        "VIDEOSPACENET {role} [{:<6} {:>5} MB] {:<28}: {g_pass}/8 verified | {avg_ms:.3} ms/frame | {} | DXGI={} ({}){miss_s}",
+                        "VIDEOSPACENET {role} [{:<6} {:>5} MB] {:<28}: {g_pass}/8 verified | {avg_ms:.3} ms (GridCNN={avg_cnn_ms:.3} ms, CPU parity err={max_grid_err:.2e}) | {} | DXGI={} ({}){miss_s}",
                         ad.vendor_name,
                         ad.vram_mb,
                         ad.name,

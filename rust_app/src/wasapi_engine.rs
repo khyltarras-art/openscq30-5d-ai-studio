@@ -10,8 +10,11 @@
 //! - Native 8-Channel 7.1 APO Peak Verification (IAudioMeterInformation) for Tab 5!
 
 use crate::audio_ai::{BLOCK_SIZE, SAMPLE_RATE};
+use crate::autoeq::AutoEqProfile;
+use crate::head_track::SharedHeadTrack;
 use crate::hrtf_vss::{resample_linear_channel, HrirBank, Spatial5DProcessor, SpatialParams, TelemetrySnapshot};
 use crate::video_mode::{FullHesuvi7ChConvolver, VideoModeDsp, VideoModeParams, VisualFrameState, VIDEO_BLOCK_SIZE};
+use crate::vision_objects::SharedAudioVisionBridge;
 use std::f32::consts::PI;
 use std::fs::File;
 use std::path::PathBuf;
@@ -228,6 +231,7 @@ pub struct AudioEndpoint {
     pub id: String,
     pub name: String,
     pub channels: u16,
+    #[allow(dead_code)]
     pub sample_rate: u32,
     pub is_virtual_sink: bool,
 }
@@ -311,9 +315,12 @@ pub enum CalibrationTestKind {
 pub struct SharedDspState {
     pub params: Mutex<SpatialParams>,
     pub pending_hrir: Mutex<Option<HrirBank>>,
+    pub autoeq_profile: Mutex<AutoEqProfile>,
+    pub head_track: Arc<SharedHeadTrack>,
     pub telemetry: Mutex<TelemetrySnapshot>,
     pub video_params: Mutex<VideoModeParams>,
     pub visual_state: Arc<Mutex<VisualFrameState>>,
+    pub av_bridge: Arc<SharedAudioVisionBridge>,
     pub test_label: Mutex<String>,
     pub status_text: Mutex<String>,
     pub cal_blind_slot: AtomicUsize,
@@ -326,9 +333,12 @@ impl SharedDspState {
         Arc::new(Self {
             params: Mutex::new(SpatialParams::default()),
             pending_hrir: Mutex::new(None),
+            autoeq_profile: Mutex::new(AutoEqProfile::default()),
+            head_track: SharedHeadTrack::new(),
             telemetry: Mutex::new(TelemetrySnapshot::default()),
             video_params: Mutex::new(VideoModeParams::default()),
             visual_state: Arc::new(Mutex::new(VisualFrameState::default())),
+            av_bridge: Arc::new(SharedAudioVisionBridge::new()),
             test_label: Mutex::new(String::new()),
             status_text: Mutex::new("Engine Idle • Pure Native Rust WASAPI Ready".into()),
             cal_blind_slot: AtomicUsize::new(0),
@@ -388,6 +398,7 @@ impl LiveAudioEngine {
 
     pub fn stop_all(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
+        self.shared.av_bridge.set_inactive();
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
@@ -635,39 +646,112 @@ unsafe fn write_stereo_to_render(
     }
 }
 
+/// Stateful 16-Tap Blackman-Windowed Sinc Anti-Aliasing Resampler (`192 kHz` / `96 kHz` / `44.1 kHz` <-> `48 kHz`!).
+/// Eliminates box-filter HF rolloff and aliasing fold-back on high-rate VB-Cable / audiophile DACs
+/// with zero boundary clicks across WASAPI packet edges!
+struct SincResampler {
+    ch: usize,
+    ratio: f64,   // in_sr / out_sr
+    cutoff: f32,  // anti-aliasing Nyquist cutoff (<= 0.92 * min(1, 1/ratio))
+    pos: f64,     // fractional cursor in `hist` frames
+    hist: Vec<f32>, // interleaved ring history
+}
+
+impl SincResampler {
+    const TAPS: usize = 16;
+    const HALF: isize = 8; // taps cover [-7 .. +8] around floor(pos)
+
+    fn new(ch: usize, orig_sr: u32, target_sr: u32) -> Self {
+        let ratio = (orig_sr.max(1) as f64) / (target_sr.max(1) as f64);
+        let cutoff = if ratio > 1.0 {
+            (0.92 / (ratio as f32)).clamp(0.05, 0.96)
+        } else {
+            0.96f32
+        };
+        // Pre-seed HALF zero frames of causal history so initial frames interpolate cleanly
+        Self {
+            ch: ch.max(1),
+            ratio,
+            cutoff,
+            pos: Self::HALF as f64,
+            hist: vec![0.0f32; (Self::HALF as usize) * ch.max(1)],
+        }
+    }
+
+    fn process(&mut self, src: &[f32], out: &mut Vec<f32>) {
+        if src.is_empty() {
+            return;
+        }
+        self.hist.extend_from_slice(src);
+        let total_frames = self.hist.len() / self.ch;
+        let max_pos = (total_frames as isize) - Self::HALF;
+        if max_pos <= 0 {
+            return;
+        }
+        let max_pos_f = max_pos as f64;
+        let ch = self.ch;
+        let fc = self.cutoff;
+        let taps_f = Self::TAPS as f32;
+
+        while self.pos < max_pos_f {
+            let base = self.pos.floor() as isize;
+            let frac = (self.pos - (base as f64)) as f32;
+            let mut weights = [0.0f32; Self::TAPS];
+            let mut wsum = 0.0f32;
+            for k in 0..Self::TAPS {
+                let offset = (k as isize) - (Self::HALF - 1); // -7 .. +8
+                let x = (offset as f32) - frac;
+                let sinc = if x.abs() < 1e-5 {
+                    fc
+                } else {
+                    let px = PI * fc * x;
+                    px.sin() / (PI * x)
+                };
+                // Blackman window over [-HALF .. +HALF] (74 dB stopband rejection!)
+                let u = ((k as f32) + 0.5 - frac) / taps_f;
+                let win = if (0.0..=1.0).contains(&u) {
+                    0.42 - 0.5 * (2.0 * PI * u).cos() + 0.08 * (4.0 * PI * u).cos()
+                } else {
+                    0.0
+                };
+                let w = sinc * win;
+                weights[k] = w;
+                wsum += w;
+            }
+            let inv_sum = if wsum.abs() > 1e-6 { 1.0 / wsum } else { 1.0 };
+            for w in &mut weights {
+                *w *= inv_sum;
+            }
+
+            let out_base = out.len();
+            out.resize(out_base + ch, 0.0);
+            for k in 0..Self::TAPS {
+                let frame_idx = (base + (k as isize) - (Self::HALF - 1)) as usize;
+                let w = weights[k];
+                let s_off = frame_idx * ch;
+                for c in 0..ch {
+                    out[out_base + c] += self.hist[s_off + c] * w;
+                }
+            }
+            self.pos += self.ratio;
+        }
+
+        // Discard already-consumed frames while keeping `HALF` frames of left history!
+        let keep_start = (self.pos.floor() as isize - Self::HALF).max(0) as usize;
+        if keep_start > 0 {
+            self.hist.drain(0..keep_start * ch);
+            self.pos -= keep_start as f64;
+        }
+    }
+}
+
 fn resample_interleaved(src: &[f32], ch: usize, orig_sr: u32, target_sr: u32) -> Vec<f32> {
     if orig_sr == target_sr || src.is_empty() {
         return src.to_vec();
     }
-    let n_in = src.len() / ch;
-    let n_out = ((n_in as f64) * (target_sr as f64) / (orig_sr as f64)).round().max(1.0) as usize;
-    let mut out = vec![0.0f32; n_out * ch];
-    let ratio = (n_in as f64) / (n_out as f64);
-    if ratio > 1.5 {
-        // Anti-aliased box-filter decimation (essential for 192 kHz / 96 kHz VB-Cable -> 48 kHz!)
-        for i in 0..n_out {
-            let s0 = ((i as f64) * ratio).floor() as usize;
-            let s1 = ((((i + 1) as f64) * ratio).ceil() as usize).min(n_in).max(s0 + 1);
-            let inv = 1.0f32 / ((s1 - s0) as f32);
-            for c in 0..ch {
-                let mut sum = 0.0f32;
-                for s in s0..s1 {
-                    sum += src[s * ch + c];
-                }
-                out[i * ch + c] = sum * inv;
-            }
-        }
-    } else {
-        for i in 0..n_out {
-            let pos = (i as f64) * ratio;
-            let idx = (pos as usize).min(n_in - 1);
-            let next = (idx + 1).min(n_in - 1);
-            let frac = (pos - idx as f64) as f32;
-            for c in 0..ch {
-                out[i * ch + c] = src[idx * ch + c] * (1.0 - frac) + src[next * ch + c] * frac;
-            }
-        }
-    }
+    let mut rs = SincResampler::new(ch, orig_sr, target_sr);
+    let mut out = Vec::with_capacity(((src.len() as f64) * (target_sr as f64) / (orig_sr as f64)).ceil() as usize + ch * 4);
+    rs.process(src, &mut out);
     out
 }
 
@@ -704,6 +788,9 @@ fn run_wasapi_live_loop(
         out_ac.Start().map_err(|e| format!("out Start: {e}"))?;
 
         let mut proc = Spatial5DProcessor::new();
+        let mut cap_rs = SincResampler::new(cap_ch as usize, cap_sr, SAMPLE_RATE as u32);
+        let mut out_rs = SincResampler::new(2, SAMPLE_RATE as u32, out_sr);
+        let mut out_rs_buf: Vec<f32> = Vec::with_capacity(BLOCK_SIZE * 4);
         let mut accum: Vec<f32> = Vec::with_capacity(BLOCK_SIZE * (cap_ch as usize) * 4);
         let mut out_blk = [0.0f32; BLOCK_SIZE * 2];
         let mut tel_div = 0u32;
@@ -747,8 +834,7 @@ fn run_wasapi_live_loop(
                         if cap_sr == SAMPLE_RATE as u32 {
                             accum.extend_from_slice(slice);
                         } else {
-                            let res = resample_interleaved(slice, ch, cap_sr, SAMPLE_RATE as u32);
-                            accum.extend_from_slice(&res);
+                            cap_rs.process(slice, &mut accum);
                         }
                     }
                     let _ = lb_cc.ReleaseBuffer(num_frames);
@@ -757,11 +843,16 @@ fn run_wasapi_live_loop(
                 }
             }
 
-            // Sync UI parameters & any pending HeSuVi HRIR bank cleanly
+            // Sync UI parameters, AutoEq profile, OpenTrack Head-Tracking, & pending HRIR/SOFA bank cleanly
             let pending_hrir = shared.pending_hrir.lock().ok().and_then(|mut g| g.take());
             if let Ok(p) = shared.params.lock() {
                 proc.sync_params(&p, pending_hrir);
             }
+            if let Ok(aeq) = shared.autoeq_profile.try_lock() {
+                proc.set_autoeq_profile(&aeq);
+            }
+            let (ht_yaw, ht_pitch) = shared.head_track.read_audio_angles();
+            proc.set_head_pose(ht_yaw, ht_pitch);
 
             // Process exact BLOCK_SIZE frames
             let blk_samples = BLOCK_SIZE * (cap_ch as usize);
@@ -788,8 +879,9 @@ fn run_wasapi_live_loop(
                 if out_sr == SAMPLE_RATE as u32 {
                     write_stereo_to_render(&out_ac, &out_rc, out_ch as usize, out_buf, &out_blk, stop);
                 } else {
-                    let res = resample_interleaved(&out_blk, 2, SAMPLE_RATE as u32, out_sr);
-                    write_stereo_to_render(&out_ac, &out_rc, out_ch as usize, out_buf, &res, stop);
+                    out_rs_buf.clear();
+                    out_rs.process(&out_blk, &mut out_rs_buf);
+                    write_stereo_to_render(&out_ac, &out_rc, out_ch as usize, out_buf, &out_rs_buf, stop);
                 }
                 started_writing = true;
 
@@ -865,6 +957,9 @@ fn run_wasapi_video_sync_loop(
             .map(|g| g.hesuvi_profile.clone())
             .unwrap_or_default();
         let mut dsp = VideoModeDsp::new(&init_profile);
+        let mut cap_rs = SincResampler::new(cap_ch as usize, cap_sr, SAMPLE_RATE as u32);
+        let mut out_rs = SincResampler::new(2, SAMPLE_RATE as u32, out_sr);
+        let mut out_rs_buf: Vec<f32> = Vec::with_capacity(VIDEO_BLOCK_SIZE * 4);
         let mut accum: Vec<f32> = Vec::with_capacity(VIDEO_BLOCK_SIZE * (cap_ch as usize) * 12);
         let mut out_blk = [0.0f32; VIDEO_BLOCK_SIZE * 2];
         let mut drift_buf: Vec<f32> = Vec::with_capacity((VIDEO_BLOCK_SIZE + 4) * 2);
@@ -918,8 +1013,7 @@ fn run_wasapi_video_sync_loop(
                         if cap_sr == SAMPLE_RATE as u32 {
                             accum.extend_from_slice(slice);
                         } else {
-                            let res = resample_interleaved(slice, ch, cap_sr, SAMPLE_RATE as u32);
-                            accum.extend_from_slice(&res);
+                            cap_rs.process(slice, &mut accum);
                         }
                     }
                     let _ = lb_cc.ReleaseBuffer(num_frames);
@@ -928,10 +1022,13 @@ fn run_wasapi_video_sync_loop(
                 }
             }
 
-            // Non-blocking parameter + predictive visual snapshot (audio thread NEVER waits!)
+            // Non-blocking parameter, AutoEq, OpenTrack Head-Tracking + predictive visual snapshot (audio thread NEVER waits!)
             if let Ok(p) = shared.params.try_lock() { spatial_cache = p.clone(); }
             if let Ok(vp) = shared.video_params.try_lock() { vparams_cache = vp.clone(); }
             if let Ok(vs) = shared.visual_state.try_lock() { vis_cache = vs.clone(); }
+            if let Ok(aeq) = shared.autoeq_profile.try_lock() { dsp.set_autoeq_profile(&aeq); }
+            let (ht_yaw, ht_pitch) = shared.head_track.read_audio_angles();
+            dsp.set_head_pose(ht_yaw, ht_pitch);
 
             let blk_samples = VIDEO_BLOCK_SIZE * (cap_ch as usize);
             // Only recover from massive OS sleep/hibernate stalls (> 200 ms); NEVER chop normal jitter!
@@ -950,6 +1047,7 @@ fn run_wasapi_video_sync_loop(
                     &vparams_cache,
                     &vis_cache,
                 );
+                dsp.publish_av_cue(&shared.av_bridge);
                 let dt_ms = t0.elapsed().as_secs_f32() * 1000.0;
                 dsp_ms_ema = 0.85 * dsp_ms_ema + 0.15 * dt_ms;
                 accum.drain(0..blk_samples);
@@ -993,8 +1091,9 @@ fn run_wasapi_video_sync_loop(
                     }
                     write_stereo_to_render(&out_ac, &out_rc, out_ch as usize, out_buf, &drift_buf, stop);
                 } else {
-                    let res = resample_interleaved(&out_blk, 2, SAMPLE_RATE as u32, out_sr);
-                    write_stereo_to_render(&out_ac, &out_rc, out_ch as usize, out_buf, &res, stop);
+                    out_rs_buf.clear();
+                    out_rs.process(&out_blk, &mut out_rs_buf);
+                    write_stereo_to_render(&out_ac, &out_rc, out_ch as usize, out_buf, &out_rs_buf, stop);
                 }
                 started_writing = true;
 
@@ -1013,6 +1112,8 @@ fn run_wasapi_video_sync_loop(
                         t.drift_trims = drift_trims;
                         t.underruns = underruns;
                         t.night_lift_db = dsp.night_lift_db;
+                        t.ai_sleeping = dsp.is_sleeping();
+                        t.ab_match_db = dsp.ab_match_db();
                     }
                 }
             }

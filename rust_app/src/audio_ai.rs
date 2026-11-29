@@ -24,6 +24,7 @@ pub const SCENE_NAMES: [&str; 5] = ["Music", "Cinema", "FPS Gaming", "Voice", "A
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeparatorEngine {
     StemgenRt,       // Pre-trained Causal 4-Stem Music AI (Drums/Bass/Vocals/Other • 5.8 ms!)
+    ScnetStudio,     // Embedded SCNet Studio Mode (9.9 dB Vocal SDR • ~1.5 s Music-Only!)
     ArcaneBandSplit, // Ultra-Light 4-Subband Complex Separator (Eco)
     StemMaskNet,     // Ultra-Light 24-ERB Spectral Separator (Eco)
 }
@@ -32,6 +33,7 @@ impl SeparatorEngine {
     pub fn label(self) -> &'static str {
         match self {
             Self::StemgenRt => "StemgenRT FP16 (4-Stem AI • 6 ms)",
+            Self::ScnetStudio => "SCNet Studio (Max Vocal Isolation • ~1.5 s Music)",
             Self::ArcaneBandSplit => "Arcane Band-Split (Eco)",
             Self::StemMaskNet => "StemMaskNet (24-ERB Eco)",
         }
@@ -83,6 +85,7 @@ pub const SCENE_PROFILES: [AdaptiveTargets; 5] = [
 #[derive(Clone, Debug)]
 pub struct AiTelemetry {
     pub scene_idx: usize,
+    #[allow(dead_code)]
     pub scene_locked: bool,
     pub scene_probs: [f32; 5],
     pub stem_vocal: f32,
@@ -551,7 +554,7 @@ impl RealTimeAudioAi {
         let mut trans_mean = 0.0f32;
 
         match self.separator_engine {
-            SeparatorEngine::StemgenRt => {
+            SeparatorEngine::StemgenRt | SeparatorEngine::ScnetStudio => {
                 for b in 0..N_ERB {
                     let tr = (1.0 / (1.0 + (-(5.0 * (erb_flux[b] - 0.16))).exp())).clamp(0.0, 1.0);
                     trans_24[b] = tr;

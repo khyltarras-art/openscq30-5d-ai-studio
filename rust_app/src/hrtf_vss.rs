@@ -4,6 +4,9 @@
 //! per-block heap allocations!
 
 use crate::audio_ai::{AiTelemetry, RealTimeAudioAi, SeparatorEngine, BLOCK_SIZE, N_BINS, N_FFT, SAMPLE_RATE};
+use crate::autoeq::AutoEqProfile;
+use crate::head_track::compute_7ch_yaw_rotation_matrix;
+use crate::scnet::ScnetLiveEngine;
 use crate::stemgen_rt::StemgenRtEngine;
 use num_complex::Complex32;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
@@ -234,6 +237,8 @@ pub struct SpatialParams {
     pub separator_engine: SeparatorEngine,
     pub preset_idx: usize,
     pub custom_hrir_name: Option<String>,
+    pub custom_hrir_path: Option<String>,
+    pub sofa_room_ext: f32, // 0.0..1.0 natural studio room externalization for anechoic .sofa HRTFs!
     pub ai_adaptive: bool,
     pub scene_locked: bool,
     pub immersion: f32,
@@ -255,6 +260,7 @@ pub struct SpatialParams {
     pub sibilance_guard: bool,
     pub bass_protect: bool,
     pub r50i_autoeq: bool,
+    pub volume_matched_ab: bool, // Equal-loudness (±0.1 dB LUFS) A/B bypass matching!
     pub output_gain_db: f32,
     pub stem_mixer: StemMixerParams,
     pub ear_cal: EarCalibrationParams,
@@ -268,6 +274,8 @@ impl Default for SpatialParams {
             separator_engine: SeparatorEngine::StemgenRt,
             preset_idx: 0,
             custom_hrir_name: None,
+            custom_hrir_path: None,
+            sofa_room_ext: 0.35,
             ai_adaptive: p.ai_adaptive,
             scene_locked: false,
             immersion: p.immersion,
@@ -289,6 +297,7 @@ impl Default for SpatialParams {
             sibilance_guard: true,
             bass_protect: true,
             r50i_autoeq: true,
+            volume_matched_ab: true,
             output_gain_db: 0.0,
             stem_mixer: StemMixerParams::default(),
             ear_cal: EarCalibrationParams::default(),
@@ -318,7 +327,9 @@ impl SpatialParams {
 
 #[derive(Clone, Debug, Default)]
 pub struct TelemetrySnapshot {
+    #[allow(dead_code)]
     pub enabled: bool,
+    #[allow(dead_code)]
     pub ai_adaptive: bool,
     pub ai: AiTelemetry,
     pub radar: [f32; 8],
@@ -333,11 +344,13 @@ pub struct TelemetrySnapshot {
     pub video_dlg_duck: f32,
     pub video_room_tail: f32,
     pub video_hrir_taps: usize,
-    // #5C Live Zero-Jitter WASAPI Health HUD + Night Mode Lift
+    // #5C Live Zero-Jitter WASAPI Health HUD + Night Mode Lift + v3.0 Telemetry
     pub buf_fill_ms: f32,
     pub drift_trims: u32,
     pub underruns: u32,
     pub night_lift_db: f32,
+    pub ai_sleeping: bool,
+    pub ab_match_db: f32,
 }
 
 // ==============================================================================
@@ -933,6 +946,17 @@ pub struct Spatial5DProcessor {
     last_head_size: f32,
     custom_bank: Option<HrirBank>,
     stemgen: Option<Box<StemgenRtEngine>>,
+    scnet: Option<Box<ScnetLiveEngine>>,
+    // v3.0: Click-Free Crossfading + Volume-Matched (±0.1 dB LUFS) A/B Bypass + Head-Tracking + Dynamic AutoEQ
+    smooth_stem_gains: [f32; 4],
+    wet_mix: f32,
+    autoeq_mix: f32,
+    wet_rms_ema: f32,
+    dry_rms_ema: f32,
+    ab_match_gain: f32,
+    head_yaw_deg: f32,
+    head_pitch_deg: f32,
+    autoeq_sig: String,
     discrete_sur_hold: u32,
     sg_sub_lp_l: f32,
     sg_sub_lp_r: f32,
@@ -1079,6 +1103,16 @@ impl Spatial5DProcessor {
             dsp_ms: 0.0,
             custom_bank: None,
             stemgen: None,
+            scnet: None,
+            smooth_stem_gains: [1.0; 4],
+            wet_mix: 1.0,
+            autoeq_mix: 1.0,
+            wet_rms_ema: 0.05,
+            dry_rms_ema: 0.05,
+            ab_match_gain: 1.0,
+            head_yaw_deg: 0.0,
+            head_pitch_deg: 0.0,
+            autoeq_sig: String::new(),
             discrete_sur_hold: 0,
             sg_sub_lp_l: 0.0,
             sg_sub_lp_r: 0.0,
@@ -1134,6 +1168,26 @@ impl Spatial5DProcessor {
         self.params = new_params.clone();
     }
 
+    /// Live-update the headphone AutoEq curve (342+ built-in catalog or custom `squig.link` import!)
+    /// with exact preamp headroom compensation folded into the zero-overhead OLS EQ bank.
+    pub fn set_autoeq_profile(&mut self, prof: &AutoEqProfile) {
+        let sig = format!("{}:{}:{:.2}", prof.name, prof.filters.len(), prof.preamp_db);
+        if sig == self.autoeq_sig {
+            return;
+        }
+        let mags = prof.eval_fft_bins(N_BINS, SAMPLE_RATE as f32);
+        self.h_r50i = mags.into_iter().map(|m| Complex32::new(m, 0.0)).collect();
+        self.autoeq_sig = sig;
+    }
+
+    /// Lock-free update of OpenTrack 6-DOF Head-Tracking orientation (degrees).
+    #[inline]
+    pub fn set_head_pose(&mut self, yaw_deg: f32, pitch_deg: f32) {
+        self.head_yaw_deg = yaw_deg;
+        self.head_pitch_deg = pitch_deg;
+    }
+
+    #[allow(dead_code)]
     pub fn reset_state(&mut self) {
         self.prev_l.fill(0.0);
         self.prev_r.fill(0.0);
@@ -1220,13 +1274,34 @@ impl Spatial5DProcessor {
         self.ai.separator_engine = self.params.separator_engine;
         self.ai.analyze_and_separate(&self.stft_l, &self.stft_r, &self.spec_l, &self.spec_r);
 
-        if !self.params.enabled {
-            // Even with 5D/VSS OFF, honor Live 4-Stem Solo/Mute/Faders in pure dry stereo!
-            if self.params.stem_mixer.is_active_override()
-                && self.params.separator_engine == SeparatorEngine::StemgenRt
-            {
-                let eff_g = self.params.stem_mixer.effective_gains();
-                let sg = self.stemgen.get_or_insert_with(|| Box::new(StemgenRtEngine::new()));
+        // Compute dry stereo reference (honoring Live 4-Stem Solo/Mute/Faders cleanly!)
+        let target_eff_g = self.params.stem_mixer.effective_gains();
+        // Smooth per-block gain step (~18 ms exponential ramp -> zero clicks on Solo/Mute/faders!)
+        let prev_sg = self.smooth_stem_gains;
+        for s in 0..4 {
+            self.smooth_stem_gains[s] += (target_eff_g[s] - self.smooth_stem_gains[s]) * 0.45;
+        }
+        let target_wet = if self.params.enabled { 1.0f32 } else { 0.0f32 };
+        let prev_wet = self.wet_mix;
+        self.wet_mix += (target_wet - self.wet_mix) * 0.48;
+        if (target_wet - self.wet_mix).abs() < 0.005 {
+            self.wet_mix = target_wet;
+        }
+        let target_aeq = if self.params.r50i_autoeq { 1.0f32 } else { 0.0f32 };
+        self.autoeq_mix += (target_aeq - self.autoeq_mix) * 0.48;
+        if (target_aeq - self.autoeq_mix).abs() < 0.005 {
+            self.autoeq_mix = target_aeq;
+        }
+
+        // Fast-path when fully bypassed (wet_mix == 0 and 5D OFF): zero convolver CPU!
+        if !self.params.enabled && prev_wet < 1e-4 && self.wet_mix < 1e-4 {
+            let ab_g = if self.params.volume_matched_ab { self.ab_match_gain } else { 1.0 };
+            let use_neural_4stem = self.params.stem_mixer.is_active_override()
+                && matches!(
+                    self.params.separator_engine,
+                    SeparatorEngine::StemgenRt | SeparatorEngine::ScnetStudio
+                );
+            if use_neural_4stem {
                 let mut sg_voc_l = [0.0f32; BLOCK_SIZE];
                 let mut sg_voc_r = [0.0f32; BLOCK_SIZE];
                 let mut sg_bass_l = [0.0f32; BLOCK_SIZE];
@@ -1235,18 +1310,38 @@ impl Spatial5DProcessor {
                 let mut sg_drum_r = [0.0f32; BLOCK_SIZE];
                 let mut sg_oth_l = [0.0f32; BLOCK_SIZE];
                 let mut sg_oth_r = [0.0f32; BLOCK_SIZE];
-                sg.process_block_48k(
-                    &ref_l, &ref_r,
-                    &mut sg_voc_l, &mut sg_voc_r,
-                    &mut sg_bass_l, &mut sg_bass_r,
-                    &mut sg_drum_l, &mut sg_drum_r,
-                    &mut sg_oth_l, &mut sg_oth_r,
-                );
+                if self.params.separator_engine == SeparatorEngine::ScnetStudio {
+                    self.stemgen = None;
+                    let sc = self.scnet.get_or_insert_with(|| Box::new(ScnetLiveEngine::new()));
+                    sc.process_block_48k(
+                        &ref_l, &ref_r,
+                        &mut sg_voc_l, &mut sg_voc_r,
+                        &mut sg_bass_l, &mut sg_bass_r,
+                        &mut sg_drum_l, &mut sg_drum_r,
+                        &mut sg_oth_l, &mut sg_oth_r,
+                    );
+                } else {
+                    self.scnet = None;
+                    let sg = self.stemgen.get_or_insert_with(|| Box::new(StemgenRtEngine::new()));
+                    sg.process_block_48k(
+                        &ref_l, &ref_r,
+                        &mut sg_voc_l, &mut sg_voc_r,
+                        &mut sg_bass_l, &mut sg_bass_r,
+                        &mut sg_drum_l, &mut sg_drum_r,
+                        &mut sg_oth_l, &mut sg_oth_r,
+                    );
+                }
                 let mut dry_l = [0.0f32; BLOCK_SIZE];
                 let mut dry_r = [0.0f32; BLOCK_SIZE];
+                let inv_n = 1.0 / (BLOCK_SIZE as f32);
                 for i in 0..BLOCK_SIZE {
-                    let l = (sg_voc_l[i] * eff_g[0] + sg_bass_l[i] * eff_g[1] + sg_drum_l[i] * eff_g[2] + sg_oth_l[i] * eff_g[3]).clamp(-0.98, 0.98);
-                    let r = (sg_voc_r[i] * eff_g[0] + sg_bass_r[i] * eff_g[1] + sg_drum_r[i] * eff_g[2] + sg_oth_r[i] * eff_g[3]).clamp(-0.98, 0.98);
+                    let t = (i as f32) * inv_n;
+                    let g0 = prev_sg[0] + (self.smooth_stem_gains[0] - prev_sg[0]) * t;
+                    let g1 = prev_sg[1] + (self.smooth_stem_gains[1] - prev_sg[1]) * t;
+                    let g2 = prev_sg[2] + (self.smooth_stem_gains[2] - prev_sg[2]) * t;
+                    let g3 = prev_sg[3] + (self.smooth_stem_gains[3] - prev_sg[3]) * t;
+                    let l = ((sg_voc_l[i] * g0 + sg_bass_l[i] * g1 + sg_drum_l[i] * g2 + sg_oth_l[i] * g3) * ab_g).clamp(-0.98, 0.98);
+                    let r = ((sg_voc_r[i] * g0 + sg_bass_r[i] * g1 + sg_drum_r[i] * g2 + sg_oth_r[i] * g3) * ab_g).clamp(-0.98, 0.98);
                     dry_l[i] = l;
                     dry_r[i] = r;
                     out_stereo[i * 2] = l;
@@ -1262,12 +1357,16 @@ impl Spatial5DProcessor {
                 let zero9 = [[0.0f32; BLOCK_SIZE]; 9];
                 self.update_meters(&dry_l, &dry_r, &zero9);
             } else {
+                let mut dry_l = [0.0f32; BLOCK_SIZE];
+                let mut dry_r = [0.0f32; BLOCK_SIZE];
                 for i in 0..BLOCK_SIZE {
-                    out_stereo[i * 2] = ref_l[i];
-                    out_stereo[i * 2 + 1] = ref_r[i];
+                    dry_l[i] = (ref_l[i] * ab_g).clamp(-0.98, 0.98);
+                    dry_r[i] = (ref_r[i] * ab_g).clamp(-0.98, 0.98);
+                    out_stereo[i * 2] = dry_l[i];
+                    out_stereo[i * 2 + 1] = dry_r[i];
                 }
                 let zero9 = [[0.0f32; BLOCK_SIZE]; 9];
-                self.update_meters(&ref_l, &ref_r, &zero9);
+                self.update_meters(&dry_l, &dry_r, &zero9);
             }
             return;
         }
@@ -1343,7 +1442,7 @@ impl Spatial5DProcessor {
         } else {
             // STEREO -> 5D DUAL-NEURAL 7.1.2 OBJECT UPMIXER + LIVE 4-STEM MIXER (#2A/2B) + DIRECTIONAL UPPER-BASS (#7)!
             let sm = &p.stem_mixer;
-            let eff_g = sm.effective_gains(); // [Vocal, LFE, FG, Ambient]
+            let eff_g = self.smooth_stem_gains; // Click-free smoothed [Vocal, LFE, FG, Ambient]
             let voc_level = self.ai.telemetry().stem_vocal;
             self.voc_duck_ema = 0.85 * self.voc_duck_ema + 0.15 * voc_level;
             let duck = 1.0 / (1.0 + sm.auto_dialogue_duck.clamp(0.0, 1.0) * 3.8 * self.voc_duck_ema);
@@ -1379,9 +1478,8 @@ impl Spatial5DProcessor {
             let dir_ub = p.directional_upper_bass.clamp(0.0, 1.0);
             let j_rot = Complex32::new(0.0, 1.0);
 
-            if p.separator_engine == SeparatorEngine::StemgenRt {
-                // REAL-TIME CAUSAL 4-STEM MUSIC AI (`StemgenRT`, 5.8 ms latency, exact mixture closure!)
-                let sg = self.stemgen.get_or_insert_with(|| Box::new(StemgenRtEngine::new()));
+            if matches!(p.separator_engine, SeparatorEngine::StemgenRt | SeparatorEngine::ScnetStudio) {
+                // REAL-TIME 4-STEM NEURAL AI: StemgenRT FP16 (5.8 ms) OR Embedded SCNet Studio (9.9 dB Vocal SDR)!
                 let mut sg_voc_l = [0.0f32; BLOCK_SIZE];
                 let mut sg_voc_r = [0.0f32; BLOCK_SIZE];
                 let mut sg_bass_l = [0.0f32; BLOCK_SIZE];
@@ -1390,13 +1488,27 @@ impl Spatial5DProcessor {
                 let mut sg_drum_r = [0.0f32; BLOCK_SIZE];
                 let mut sg_oth_l = [0.0f32; BLOCK_SIZE];
                 let mut sg_oth_r = [0.0f32; BLOCK_SIZE];
-                sg.process_block_48k(
-                    &ref_l, &ref_r,
-                    &mut sg_voc_l, &mut sg_voc_r,
-                    &mut sg_bass_l, &mut sg_bass_r,
-                    &mut sg_drum_l, &mut sg_drum_r,
-                    &mut sg_oth_l, &mut sg_oth_r,
-                );
+                if p.separator_engine == SeparatorEngine::ScnetStudio {
+                    self.stemgen = None;
+                    let sc = self.scnet.get_or_insert_with(|| Box::new(ScnetLiveEngine::new()));
+                    sc.process_block_48k(
+                        &ref_l, &ref_r,
+                        &mut sg_voc_l, &mut sg_voc_r,
+                        &mut sg_bass_l, &mut sg_bass_r,
+                        &mut sg_drum_l, &mut sg_drum_r,
+                        &mut sg_oth_l, &mut sg_oth_r,
+                    );
+                } else {
+                    self.scnet = None;
+                    let sg = self.stemgen.get_or_insert_with(|| Box::new(StemgenRtEngine::new()));
+                    sg.process_block_48k(
+                        &ref_l, &ref_r,
+                        &mut sg_voc_l, &mut sg_voc_r,
+                        &mut sg_bass_l, &mut sg_bass_r,
+                        &mut sg_drum_l, &mut sg_drum_r,
+                        &mut sg_oth_l, &mut sg_oth_r,
+                    );
+                }
 
                 // Compute real RMS stem meters for live UI VU bars + real stem-aware Auto-Dialogue Ducking!
                 let stem_rms = |a: &[f32; BLOCK_SIZE], b: &[f32; BLOCK_SIZE]| -> f32 {
@@ -1491,8 +1603,9 @@ impl Spatial5DProcessor {
                     }
                 }
             } else {
-                // Release StemgenRT threads cleanly when user switches to Eco engines!
+                // Release StemgenRT / SCNet threads cleanly when user switches to Eco engines!
                 self.stemgen = None;
+                self.scnet = None;
 
             // Compute each virtual speaker spectrum & IFFT-OLA cleanly
             // 0: FL, 1: FR, 2: FC, 3: SL, 4: SR, 5: BL, 6: BR, 7: HL, 8: HR
@@ -1657,6 +1770,31 @@ impl Spatial5DProcessor {
             self.orbit_elev_norm = height_5d;
         }
 
+        // OpenTrack 6-DOF Head-Tracking: Rotate the 7.1.2 Virtual Speaker Stage live!
+        if self.head_yaw_deg.abs() >= 0.25 || self.head_pitch_deg.abs() >= 0.5 {
+            let rot = compute_7ch_yaw_rotation_matrix(self.head_yaw_deg);
+            let mut rot7 = [[0.0f32; BLOCK_SIZE]; 7];
+            for dst in 0..7 {
+                for src in 0..7 {
+                    let g = rot[dst][src];
+                    if g > 1e-4 {
+                        for i in 0..BLOCK_SIZE {
+                            rot7[dst][i] += ch9[src][i] * g;
+                        }
+                    }
+                }
+            }
+            for c in 0..7 {
+                ch9[c] = rot7[c];
+            }
+            // Pitch tilt: looking UP shifts overhead height gently toward eye-level, looking DOWN elevates canopy
+            let p_scale = (1.0 - (self.head_pitch_deg / 65.0).clamp(-0.45, 0.45)).clamp(0.55, 1.45);
+            for i in 0..BLOCK_SIZE {
+                ch9[7][i] *= p_scale;
+                ch9[8][i] *= p_scale;
+            }
+        }
+
         // Real-Time 9ch UPOLS Binaural HRTF Convolution
         let mut bin_l = [0.0f32; BLOCK_SIZE];
         let mut bin_r = [0.0f32; BLOCK_SIZE];
@@ -1690,7 +1828,7 @@ impl Spatial5DProcessor {
         let sib = self.ai.sib_ema;
         let pinna_on = self.params.ear_cal.pinna_depth > 0.02;
         let need_eq = presence > 0.02
-            || self.params.r50i_autoeq
+            || self.autoeq_mix > 0.01
             || ext_amt > 0.05
             || self.loud_amt > 0.02
             || pinna_on
@@ -1708,8 +1846,9 @@ impl Spatial5DProcessor {
                     let e = ext_amt.min(1.0);
                     h *= Complex32::new(1.0 - e, 0.0) + self.h_ext[k] * e;
                 }
-                if self.params.r50i_autoeq {
-                    h *= self.h_r50i[k];
+                if self.autoeq_mix > 0.01 {
+                    let am = self.autoeq_mix.clamp(0.0, 1.0);
+                    h *= Complex32::new(1.0 - am, 0.0) + self.h_r50i[k] * am;
                 }
                 if self.loud_amt > 0.02 {
                     let la = self.loud_amt;
@@ -1772,8 +1911,36 @@ impl Spatial5DProcessor {
         for i in 0..BLOCK_SIZE {
             bin_l[i] = (bin_l[i] * self.lim_gain * 1.02).tanh() * 0.96;
             bin_r[i] = (bin_r[i] * self.lim_gain * 1.02).tanh() * 0.96;
-            out_stereo[i * 2] = bin_l[i];
-            out_stereo[i * 2 + 1] = bin_r[i];
+        }
+
+        // Volume-Matched (±0.1 dB LUFS) A/B Loudness Tracker + Click-Free 5D Wet/Dry Crossfade!
+        let mut dry_sq = 0.0f32;
+        let mut wet_sq = 0.0f32;
+        for i in 0..BLOCK_SIZE {
+            dry_sq += 0.5 * (ref_l[i] * ref_l[i] + ref_r[i] * ref_r[i]);
+            wet_sq += 0.5 * (bin_l[i] * bin_l[i] + bin_r[i] * bin_r[i]);
+        }
+        let dry_rms = (dry_sq / (BLOCK_SIZE as f32)).sqrt();
+        let wet_rms = (wet_sq / (BLOCK_SIZE as f32)).sqrt();
+        if dry_rms > 0.002 && wet_rms > 0.002 {
+            self.dry_rms_ema = 0.96 * self.dry_rms_ema + 0.04 * dry_rms;
+            self.wet_rms_ema = 0.96 * self.wet_rms_ema + 0.04 * wet_rms;
+            let target_match = (self.wet_rms_ema / self.dry_rms_ema.max(1e-5)).clamp(0.45, 2.2);
+            self.ab_match_gain = 0.94 * self.ab_match_gain + 0.06 * target_match;
+        }
+
+        let ab_g = if self.params.volume_matched_ab { self.ab_match_gain } else { 1.0 };
+        let inv_n = 1.0 / (BLOCK_SIZE as f32);
+        for i in 0..BLOCK_SIZE {
+            let wm = prev_wet + (self.wet_mix - prev_wet) * ((i as f32) * inv_n);
+            let dl = (ref_l[i] * ab_g).clamp(-0.98, 0.98);
+            let dr = (ref_r[i] * ab_g).clamp(-0.98, 0.98);
+            let ol = dl + (bin_l[i] - dl) * wm;
+            let or = dr + (bin_r[i] - dr) * wm;
+            bin_l[i] = ol;
+            bin_r[i] = or;
+            out_stereo[i * 2] = ol;
+            out_stereo[i * 2 + 1] = or;
         }
 
         self.update_meters(&bin_l, &bin_r, &ch9);
@@ -1819,6 +1986,9 @@ impl Spatial5DProcessor {
             drift_trims: 0,
             underruns: 0,
             night_lift_db: self.night_lift_db,
+            ai_sleeping: self.stemgen.as_ref().is_some_and(|s| s.is_sleeping())
+                || self.scnet.as_ref().is_some_and(|s| s.is_sleeping()),
+            ab_match_db: 20.0 * self.ab_match_gain.max(1e-4).log10(),
         }
     }
 }

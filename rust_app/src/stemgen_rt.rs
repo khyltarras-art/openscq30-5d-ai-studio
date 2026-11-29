@@ -1393,6 +1393,9 @@ pub struct StemgenRtEngine {
     fifo44_out: [[Vec<f32>; 2]; 4],
     us_pos: f64,
     hop_out: FourStemHop,
+    // Smart Silence Auto-Sleep (0.0% CPU when paused > 0.5 s below -70 dBFS!)
+    silence_samples: usize,
+    sleeping: bool,
 }
 
 impl StemgenRtEngine {
@@ -1420,9 +1423,15 @@ impl StemgenRtEngine {
             fifo44_out: std::array::from_fn(|_| [vec![0.0; 132], vec![0.0; 132]]),
             us_pos: 1.0,
             hop_out: FourStemHop::default(),
+            silence_samples: 0,
+            sleeping: false,
         };
         eng.reset();
         eng
+    }
+
+    pub fn is_sleeping(&self) -> bool {
+        self.sleeping
     }
 
     pub fn reset(&mut self) {
@@ -1486,6 +1495,32 @@ impl StemgenRtEngine {
         other_r: &mut [f32],
     ) {
         let n = in_l.len();
+        // 0. Smart Silence Auto-Sleep (< -70 dBFS for > 0.5 s -> 0.0% CPU, instant <1 ms wake!)
+        let mut peak = 0.0f32;
+        for i in 0..n {
+            peak = peak.max(in_l[i].abs()).max(in_r[i].abs());
+        }
+        if peak < 3.2e-4 {
+            self.silence_samples = self.silence_samples.saturating_add(n);
+            if self.silence_samples >= 24_000 {
+                self.sleeping = true;
+                voc_l[..n].fill(0.0);
+                voc_r[..n].fill(0.0);
+                bass_l[..n].fill(0.0);
+                bass_r[..n].fill(0.0);
+                drums_l[..n].fill(0.0);
+                drums_r[..n].fill(0.0);
+                other_l[..n].fill(0.0);
+                other_r[..n].fill(0.0);
+                return;
+            }
+        } else {
+            if self.sleeping {
+                self.reset();
+                self.sleeping = false;
+            }
+            self.silence_samples = 0;
+        }
         // 1. Streaming cubic downsample 48,000 Hz -> 44,100 Hz
         self.in48_l.extend_from_slice(in_l);
         self.in48_r.extend_from_slice(in_r);
