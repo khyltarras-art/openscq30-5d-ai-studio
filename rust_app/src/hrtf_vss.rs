@@ -119,6 +119,7 @@ pub const VSS_PRESETS: [VssPresetSpec; 7] = [
 #[derive(Clone, Debug)]
 pub struct StemMixerParams {
     pub gains: [f32; 4],          // 0.0 .. 2.0 (1.0 = 100% unity)
+    pub reverb_sends: [f32; 4],   // 0.0 .. 2.0 (0% .. 200% upper-volume per-stem reverb send!)
     pub mute: [bool; 4],
     pub solo: [bool; 4],
     pub vocal_intimacy: f32,      // 0.0 .. 1.0 (higher = closer, crisper dead-center vocal!)
@@ -131,6 +132,7 @@ impl Default for StemMixerParams {
     fn default() -> Self {
         Self {
             gains: [1.0, 1.0, 1.0, 1.0],
+            reverb_sends: [0.15, 0.0, 0.20, 1.0],
             mute: [false; 4],
             solo: [false; 4],
             vocal_intimacy: 0.65,
@@ -171,6 +173,7 @@ impl StemMixerParams {
             0 => {
                 // Balanced 100%
                 self.gains = [1.0, 1.0, 1.0, 1.0];
+                self.reverb_sends = [0.15, 0.0, 0.20, 1.0];
                 self.vocal_intimacy = 0.65;
                 self.ambient_spread = 0.78;
                 self.auto_dialogue_duck = 0.30;
@@ -179,6 +182,7 @@ impl StemMixerParams {
             1 => {
                 // Voice Boost / Night Dialogue
                 self.gains = [1.45, 0.78, 0.85, 0.70];
+                self.reverb_sends = [0.0, 0.0, 0.10, 0.60];
                 self.vocal_intimacy = 0.92;
                 self.ambient_spread = 0.55;
                 self.auto_dialogue_duck = 0.72;
@@ -187,6 +191,7 @@ impl StemMixerParams {
             2 => {
                 // Live Karaoke / Instrumental (true 0% Vocal mute!)
                 self.gains = [0.0, 1.05, 1.08, 1.12];
+                self.reverb_sends = [0.0, 0.0, 0.25, 1.15];
                 self.mute = [true, false, false, false];
                 self.vocal_intimacy = 0.25;
                 self.ambient_spread = 0.92;
@@ -196,6 +201,7 @@ impl StemMixerParams {
             3 => {
                 // Bass & SFX Cinema
                 self.gains = [1.08, 1.38, 1.24, 1.12];
+                self.reverb_sends = [0.12, 0.10, 0.45, 1.10];
                 self.vocal_intimacy = 0.75;
                 self.ambient_spread = 0.90;
                 self.auto_dialogue_duck = 0.40;
@@ -204,6 +210,7 @@ impl StemMixerParams {
             _ => {
                 // Pure Atmosphere / 360 Halo
                 self.gains = [0.40, 0.95, 0.65, 1.55];
+                self.reverb_sends = [0.85, 0.15, 0.65, 1.65];
                 self.vocal_intimacy = 0.30;
                 self.ambient_spread = 1.0;
                 self.auto_dialogue_duck = 0.0;
@@ -947,8 +954,9 @@ pub struct Spatial5DProcessor {
     custom_bank: Option<HrirBank>,
     stemgen: Option<Box<StemgenRtEngine>>,
     scnet: Option<Box<ScnetLiveEngine>>,
-    // v3.0: Click-Free Crossfading + Volume-Matched (±0.1 dB LUFS) A/B Bypass + Head-Tracking + Dynamic AutoEQ
+    // v3.0+: Click-Free Crossfading + Volume-Matched (±0.1 dB LUFS) A/B Bypass + Per-Stem Reverb Sends
     smooth_stem_gains: [f32; 4],
+    smooth_reverb_sends: [f32; 4],
     wet_mix: f32,
     autoeq_mix: f32,
     wet_rms_ema: f32,
@@ -1105,6 +1113,7 @@ impl Spatial5DProcessor {
             stemgen: None,
             scnet: None,
             smooth_stem_gains: [1.0; 4],
+            smooth_reverb_sends: [0.15, 0.0, 0.20, 1.0],
             wet_mix: 1.0,
             autoeq_mix: 1.0,
             wet_rms_ema: 0.05,
@@ -1280,6 +1289,8 @@ impl Spatial5DProcessor {
         let prev_sg = self.smooth_stem_gains;
         for s in 0..4 {
             self.smooth_stem_gains[s] += (target_eff_g[s] - self.smooth_stem_gains[s]) * 0.45;
+            let trv = self.params.stem_mixer.reverb_sends[s].clamp(0.0, 2.0);
+            self.smooth_reverb_sends[s] += (trv - self.smooth_reverb_sends[s]) * 0.35;
         }
         let target_wet = if self.params.enabled { 1.0f32 } else { 0.0f32 };
         let prev_wet = self.wet_mix;
@@ -1596,10 +1607,17 @@ impl Spatial5DProcessor {
                     ub_dir_l[i] = (ub_l * 0.86 + ub_r * 0.14) * (0.72 * dir_ub);
                     ub_dir_r[i] = (ub_r * 0.86 + ub_l * 0.14) * (0.72 * dir_ub);
 
-                    if room_size > 0.01 {
-                        // Anti-smear reverb send: lush Other/Music + height, dry-protected Drums & Vocals!
-                        rev_l[i] = ol_w * 0.45 * side_gain + bl_d * 0.65 * rear_gain + ht_l * 0.45 * h_gain;
-                        rev_r[i] = or_w * 0.45 * side_gain + br_d * 0.65 * rear_gain + ht_r * 0.45 * h_gain;
+                    let rv = self.smooth_reverb_sends;
+                    if room_size > 0.01 || rv[0] > 0.01 || rv[1] > 0.01 || rv[2] > 0.01 || rv[3] > 0.01 {
+                        // Per-stem reverb send (0%..200% upper volume for Vocal, Bass, Drums, and Music!)
+                        rev_l[i] = vl * (0.44 * rv[0])
+                            + (ub_l + bass_hi_l * 0.55) * (0.34 * rv[1])
+                            + dl_w * (0.42 * rv[2])
+                            + (ol_w * 0.45 * side_gain + bl_d * 0.65 * rear_gain + ht_l * 0.45 * h_gain) * rv[3];
+                        rev_r[i] = vr * (0.44 * rv[0])
+                            + (ub_r + bass_hi_r * 0.55) * (0.34 * rv[1])
+                            + dr_w * (0.42 * rv[2])
+                            + (or_w * 0.45 * side_gain + br_d * 0.65 * rear_gain + ht_r * 0.45 * h_gain) * rv[3];
                     }
                 }
             } else {
@@ -1681,8 +1699,9 @@ impl Spatial5DProcessor {
                 self.ola_ub_r = our;
             }
 
-            // Anti-Smear Dry-Protected Reverb Send (skip IFFT if room_size <= 0.01!)
-            if room_size > 0.01 {
+            // Per-Stem Reverb Send (0%..200% for Vocal, Bass, Drums/FG, Ambient/Music!)
+            let rv = self.smooth_reverb_sends;
+            if room_size > 0.01 || rv[0] > 0.01 || rv[1] > 0.01 || rv[2] > 0.01 || rv[3] > 0.01 {
                 for side_idx in 0..2 {
                     for k in 0..N_BINS {
                         let fl = self.spec_l[k];
@@ -1691,21 +1710,22 @@ impl Spatial5DProcessor {
                         let side = (fl - fr) * 0.5;
                         let fl_w = mid + side * width;
                         let fr_w = mid - side * width;
+                        let mv = self.ai.m_vocal[k] * g_voc;
+                        let mb = self.ai.m_lfe[k] * g_lfe;
                         let mf = self.ai.m_fg[k] * g_fg;
                         let ma = self.ai.m_ambient[k] * g_amb;
                         let sus = if anti_smear { (1.0 - 0.88 * self.ai.m_transient[k]).clamp(0.12, 1.0) } else { 1.0 };
                         let hm = self.ai.prior_height[k] * sus * (0.72 * ma + 0.28 * mf);
-                        self.spec_tmp[k] = if side_idx == 0 {
-                            ((side * mf * 0.75 + fl_w * ma * 0.55) * (0.55 * side_gain)
-                                + (j_rot * side * ma * 0.72 + fl_w * ma * 0.44) * (0.70 * rear_gain)
-                                + fl_w * (0.55 * hm * h_gain))
-                                * sus
-                        } else {
-                            ((-side * mf * 0.75 + fr_w * ma * 0.55) * (0.55 * side_gain)
-                                + (-j_rot * side * ma * 0.72 + fr_w * ma * 0.44) * (0.70 * rear_gain)
-                                + fr_w * (0.55 * hm * h_gain))
-                                * sus
-                        };
+                        let src_s = if side_idx == 0 { fl_w } else { fr_w };
+                        let sgn = if side_idx == 0 { 1.0 } else { -1.0 };
+                        let voc_rev = mid * (mv * 0.44 * rv[0]);
+                        let bass_rev = src_s * (mb * 0.30 * rv[1]);
+                        let fg_rev = (side * (sgn * mf * 0.75) * (0.55 * side_gain) + src_s * (mf * 0.35)) * rv[2];
+                        let amb_rev = ((src_s * ma * 0.55) * (0.55 * side_gain)
+                            + (j_rot * side * (sgn * ma * 0.72) + src_s * ma * 0.44) * (0.70 * rear_gain)
+                            + src_s * (0.55 * hm * h_gain))
+                            * rv[3];
+                        self.spec_tmp[k] = (voc_rev + bass_rev + fg_rev + amb_rev) * sus;
                     }
                     if side_idx == 0 {
                         let mut ol = self.ola_rev_l;
@@ -1804,11 +1824,19 @@ impl Spatial5DProcessor {
             bin_r[i] += lfe_sig[i] + ub_dir_r[i];
         }
 
-        // 3D Hadamard FDN Room Diffusion
-        if room_size > 0.01 {
+        // 3D Hadamard FDN Room Diffusion (active whenever room_size > 0 OR any stem has custom reverb send!)
+        let max_stem_rev = self.smooth_reverb_sends.iter().copied().fold(0.0f32, f32::max);
+        let eff_room = if room_size > 0.01 {
+            room_size
+        } else if max_stem_rev > 0.05 {
+            (0.42 * max_stem_rev).clamp(0.0, 0.85)
+        } else {
+            0.0
+        };
+        if eff_room > 0.01 {
             let mut r_out_l = [0.0f32; BLOCK_SIZE];
             let mut r_out_r = [0.0f32; BLOCK_SIZE];
-            self.reverb.process_block(&rev_l, &rev_r, room_size, &mut r_out_l, &mut r_out_r);
+            self.reverb.process_block(&rev_l, &rev_r, eff_room, &mut r_out_l, &mut r_out_r);
             for i in 0..BLOCK_SIZE {
                 bin_l[i] += r_out_l[i];
                 bin_r[i] += r_out_r[i];

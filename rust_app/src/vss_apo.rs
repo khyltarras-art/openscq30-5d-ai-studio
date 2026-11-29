@@ -225,6 +225,65 @@ pub fn run_elevated_vss_script(script_rel: &str, args: &str) -> Result<String, S
     }
 }
 
+/// 1-click toggle to turn Native Windows VSS APO (`vss_apo.dll`) ON or OFF for the detected headset endpoint.
+/// Uses `apo\install.ps1` if downloaded, or directly updates the endpoint's `FxProperties` registry slot & restarts `Audiosrv` via UAC.
+pub fn toggle_native_vss_apo(headset_guid: &str, enable: bool) -> Result<String, String> {
+    if headset_guid.trim().is_empty() {
+        return Err("No target headset endpoint GUID detected — connect Bluetooth headset and click Re-Check.".into());
+    }
+    let clean_guid = headset_guid.trim().trim_matches('\'');
+    let script = local_vss_dir().join(r"apo\install.ps1");
+    if script.is_file() {
+        let arg = if enable {
+            format!("-endpoint '{clean_guid}'")
+        } else {
+            format!("-endpoint '{clean_guid}' -remove")
+        };
+        run_elevated_vss_script(r"apo\install.ps1", &arg)?;
+        return Ok(if enable {
+            "Native VSS APO turned ON (BT Sync Fix enabled).".into()
+        } else {
+            "Native VSS APO turned OFF (BT Sync Fix removed).".into()
+        });
+    }
+
+    // Direct elevated registry fallback if `vss_apo.dll` is already registered without local install.ps1
+    let fx_reg = format!(r"HKLM:\{RENDER_REG_PATH}\{clean_guid}\FxProperties");
+    let inner_ps = if enable {
+        format!(
+            "$ErrorActionPreference='Stop'; \
+             if (-not (Test-Path '{fx_reg}')) {{ New-Item -Path '{fx_reg}' -Force | Out-Null }}; \
+             Set-ItemProperty -Path '{fx_reg}' -Name '{SFX_SLOT_VAL}' -Value '{VSS_NATIVE_CLSID}' -Type String; \
+             Restart-Service Audiosrv -Force"
+        )
+    } else {
+        format!(
+            "$ErrorActionPreference='Stop'; \
+             if (Test-Path '{fx_reg}') {{ Remove-ItemProperty -Path '{fx_reg}' -Name '{SFX_SLOT_VAL}' -ErrorAction SilentlyContinue }}; \
+             Restart-Service Audiosrv -Force"
+        )
+    };
+    let encoded_cmd = format!("-NoProfile -ExecutionPolicy Bypass -Command \"{}\"", inner_ps.replace('"', "\\\""));
+    let cmd_str = format!(
+        "Start-Process powershell -Verb RunAs -Wait -ArgumentList '{}'",
+        encoded_cmd.replace('\'', "''")
+    );
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &cmd_str])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(if enable {
+            "Native VSS APO turned ON (registry SFX slot enabled & Audiosrv restarted).".into()
+        } else {
+            "Native VSS APO turned OFF (registry SFX slot cleared & Audiosrv restarted).".into()
+        })
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
 pub fn open_url(url: &str) {
     let _ = Command::new("cmd")
         .args(["/C", "start", "", url])

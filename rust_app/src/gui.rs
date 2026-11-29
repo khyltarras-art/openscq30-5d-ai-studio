@@ -38,8 +38,8 @@ use crate::video_mode::{
 };
 use crate::vision_objects::ObjectKind;
 use crate::vss_apo::{
-    download_vss_release, inspect_vss_stack, open_url, run_elevated_vss_script, VssStackStatus,
-    EAPO_URL, HESUVI_URL, VBCABLE_URL, VSS_REPO_URL,
+    download_vss_release, inspect_vss_stack, open_url, run_elevated_vss_script,
+    toggle_native_vss_apo, VssStackStatus, EAPO_URL, HESUVI_URL, VBCABLE_URL, VSS_REPO_URL,
 };
 use crate::wasapi_engine::{
     list_wasapi_endpoints, run_native_71_channel_check, AudioEndpoint, CalibrationTestKind,
@@ -216,6 +216,8 @@ pub struct StudioApp {
     saved_profiles: Vec<NamedUserProfile>,
     new_profile_name: String,
     settings_save_deadline: Option<Instant>,
+    show_upper_stem_reverb: bool,
+    vss_toggling: bool,
 }
 
 impl StudioApp {
@@ -329,12 +331,41 @@ impl StudioApp {
             saved_profiles: Vec::new(),
             new_profile_name: String::new(),
             settings_save_deadline: None,
+            show_upper_stem_reverb: true,
+            vss_toggling: false,
         };
         app.restore_persistent_settings();
         app.reshuffle_blind_hesuvi();
         app.spawn_hw_init();
         app.spawn_bg(|| BgResult::GpuAdapters(enumerate_gpu_adapters()));
         app
+    }
+
+    fn trigger_native_vss_apo_toggle(&mut self, enable: bool) {
+        if self.vss_toggling {
+            return;
+        }
+        let guid = self.vss_status.headset_guid.clone();
+        if guid.is_empty() {
+            let msg = "No headset GUID found — connect Bluetooth headset and click Re-Check in VSS APO tab.".to_string();
+            self.vss_action_ok = false;
+            self.vss_action_msg = msg.clone();
+            self.footer_msg = msg;
+            return;
+        }
+        if enable && self.engine.is_live {
+            // Prevent double-HRTF when enabling Native Windows VSS APO!
+            self.toggle_live_engine();
+        }
+        self.vss_toggling = true;
+        let msg = if enable {
+            "Enabling Native VSS APO (approve UAC prompt)…".to_string()
+        } else {
+            "Disabling Native VSS APO (approve UAC prompt)…".to_string()
+        };
+        self.vss_action_msg = msg.clone();
+        self.footer_msg = msg;
+        self.spawn_bg(move || BgResult::VssAction(toggle_native_vss_apo(&guid, enable)));
     }
 
     fn switch_tab(&mut self, next: Tab) {
@@ -775,9 +806,18 @@ impl StudioApp {
                     self.scanned_bt = list;
                 }
                 BgResult::VssAction(r) => {
+                    self.vss_toggling = false;
                     match r {
-                        Ok(m) => { self.vss_action_ok = true; self.vss_action_msg = m; }
-                        Err(e) => { self.vss_action_ok = false; self.vss_action_msg = e; }
+                        Ok(m) => {
+                            self.vss_action_ok = true;
+                            self.footer_msg = m.clone();
+                            self.vss_action_msg = m;
+                        }
+                        Err(e) => {
+                            self.vss_action_ok = false;
+                            self.footer_msg = format!("VSS APO: {e}");
+                            self.vss_action_msg = e;
+                        }
                     }
                     self.vss_status = inspect_vss_stack("R50i");
                 }
@@ -1048,7 +1088,7 @@ impl StudioApp {
                                 .corner_radius(R_CTRL)
                                 .inner_margin(egui::Margin::symmetric(5, 1))
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new("v3.1.1").monospace().size(9.8).color(WHITE));
+                                    ui.label(RichText::new("v3.1.2").monospace().size(9.8).color(WHITE));
                                 });
                             if active_audio && self.telemetry.ai_sleeping {
                                 ui.add_space(6.0);
@@ -1362,6 +1402,20 @@ impl StudioApp {
 
                         ui.add_space(6.0);
                         swiss_toggle(ui, &mut self.auto_route, "Auto-route Windows Default Audio");
+                        ui.add_space(4.0);
+                        let mut vss_on = self.vss_status.bt_sync_fix_active;
+                        let vss_lbl = if self.vss_toggling {
+                            "Native VSS APO (Applying…)"
+                        } else if self.vss_status.headset_guid.is_empty() {
+                            "Native VSS APO (No Headset GUID)"
+                        } else if vss_on {
+                            "Native VSS APO (Active)"
+                        } else {
+                            "Native VSS APO (Off)"
+                        };
+                        if swiss_toggle(ui, &mut vss_on, vss_lbl) {
+                            self.trigger_native_vss_apo_toggle(vss_on);
+                        }
                         ui.add_space(8.0);
 
                         let (lbl, icon, is_pri) = if self.engine.is_live {
@@ -2371,6 +2425,18 @@ impl StudioApp {
                         if swiss_button(ui, "Re-Check", Some(SwissIcon::Refresh), false, Vec2::new(84.0, 24.0)).clicked() {
                             self.vss_status = inspect_vss_stack("R50i");
                         }
+                        ui.add_space(10.0);
+                        let mut vss_on = self.vss_status.bt_sync_fix_active;
+                        let t_lbl = if self.vss_toggling {
+                            "Applying UAC…"
+                        } else if vss_on {
+                            "Native VSS APO: ON"
+                        } else {
+                            "Native VSS APO: OFF"
+                        };
+                        if swiss_toggle(ui, &mut vss_on, t_lbl) {
+                            self.trigger_native_vss_apo_toggle(vss_on);
+                        }
                     });
                 });
                 let s = &self.vss_status;
@@ -2932,6 +2998,10 @@ impl StudioApp {
                     if swiss_toggle(ui, &mut self.params.stem_mixer.cinema_night_mode, &lift_tag) {
                         dirty = true;
                     }
+                    ui.add_space(8.0);
+                    if swiss_pill(ui, "Upper Stem Reverb", self.show_upper_stem_reverb, 22.0).clicked() {
+                        self.show_upper_stem_reverb = !self.show_upper_stem_reverb;
+                    }
                 });
             });
 
@@ -2951,6 +3021,80 @@ impl StudioApp {
                     }
                 }
             });
+
+            // UPPER VOLUME REVERB CONSOLE (0%..200% Aux Reverb Send per Stem!)
+            if self.show_upper_stem_reverb {
+                ui.add_space(8.0);
+                egui::Frame::NONE
+                    .fill(PAPER)
+                    .stroke(Stroke::new(1.0_f32, RULE))
+                    .corner_radius(egui::CornerRadius::same(R_CTRL))
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("UPPER STEM REVERB SEND (0% – 200%)").strong().monospace().size(9.5).color(INK));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if swiss_pill(ui, "Concert +", false, 18.0).clicked() {
+                                    self.params.stem_mixer.reverb_sends = [0.65, 0.15, 0.75, 1.55];
+                                    dirty = true;
+                                }
+                                if swiss_pill(ui, "Natural", false, 18.0).clicked() {
+                                    self.params.stem_mixer.reverb_sends = [0.15, 0.0, 0.20, 1.0];
+                                    dirty = true;
+                                }
+                                if swiss_pill(ui, "All Dry", false, 18.0).clicked() {
+                                    self.params.stem_mixer.reverb_sends = [0.0, 0.0, 0.0, 0.0];
+                                    dirty = true;
+                                }
+                            });
+                        });
+                        ui.add_space(6.0);
+                        let rev_names = ["VOCAL REV", "BASS REV", "DRUMS REV", "MUSIC REV"];
+                        ui.columns(4, |rcols| {
+                            for i in 0..4 {
+                                rcols[i].vertical(|ui| {
+                                    let val = self.params.stem_mixer.reverb_sends[i];
+                                    let pct = (val * 100.0).round() as i32;
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(rev_names[i]).monospace().size(9.2).color(INK_70));
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            ui.label(
+                                                RichText::new(format!("{pct}%"))
+                                                    .strong()
+                                                    .monospace()
+                                                    .size(9.8)
+                                                    .color(if pct > 100 { INK } else if pct == 0 { INK_45 } else { INK_70 }),
+                                            );
+                                        });
+                                    });
+                                    // Crisp visual upper-volume indicator bar (0..200% with 100% unity hairline!)
+                                    let (bar_r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 5.0), Sense::hover());
+                                    let bp = ui.painter_at(bar_r);
+                                    bp.rect_filled(bar_r, 1.0, SURFACE_2);
+                                    let fill_w = (bar_r.width() * (val / 2.0).clamp(0.0, 1.0)).max(0.0);
+                                    if fill_w > 0.5 {
+                                        bp.rect_filled(
+                                            Rect::from_min_size(bar_r.min, Vec2::new(fill_w, bar_r.height())),
+                                            1.0,
+                                            INK,
+                                        );
+                                    }
+                                    let mid_x = bar_r.left() + bar_r.width() * 0.5;
+                                    bp.line_segment(
+                                        [Pos2::new(mid_x, bar_r.top()), Pos2::new(mid_x, bar_r.bottom())],
+                                        Stroke::new(1.0_f32, WHITE),
+                                    );
+                                    ui.add_space(2.0);
+                                    let sl = egui::Slider::new(&mut self.params.stem_mixer.reverb_sends[i], 0.0..=2.0)
+                                        .show_value(false);
+                                    if ui.add_sized([ui.available_width(), 16.0], sl).changed() {
+                                        dirty = true;
+                                    }
+                                });
+                            }
+                        });
+                    });
+            }
 
             ui.add_space(8.0);
             let live_stems = if video_context {

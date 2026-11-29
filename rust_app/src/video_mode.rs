@@ -2052,6 +2052,7 @@ pub struct VideoModeDsp {
     // v3.0 Dynamic AutoEQ (342+ Catalog + squig.link Import!) + Dialogue Clarity + Personal Pinna Notch
     autoeq_chain: AutoEqBiquadChain,
     smooth_stem_gains: [f32; 4],
+    smooth_reverb_sends: [f32; 4],
     wet_mix: f32,
     wet_rms_ema: f32,
     dry_rms_ema: f32,
@@ -2148,6 +2149,7 @@ impl VideoModeDsp {
             ht_ptr: 0,
             autoeq_chain: AutoEqBiquadChain::new(),
             smooth_stem_gains: [1.0; 4],
+            smooth_reverb_sends: [0.15, 0.0, 0.20, 1.0],
             wet_mix: 1.0,
             wet_rms_ema: 0.05,
             dry_rms_ema: 0.05,
@@ -2313,6 +2315,8 @@ impl VideoModeDsp {
         let target_eff_g = spatial.stem_mixer.effective_gains();
         for s in 0..4 {
             self.smooth_stem_gains[s] += (target_eff_g[s] - self.smooth_stem_gains[s]) * 0.30;
+            let trv = spatial.stem_mixer.reverb_sends[s].clamp(0.0, 2.0);
+            self.smooth_reverb_sends[s] += (trv - self.smooth_reverb_sends[s]) * 0.25;
         }
         let target_wet = if spatial.enabled { 1.0f32 } else { 0.0f32 };
         let prev_wet = self.wet_mix;
@@ -2614,12 +2618,18 @@ impl VideoModeDsp {
                 ub_dir_l[i] = (ub_l * 0.88 + ub_r * 0.12) * 0.82 * dir_ub * obj_imp_l;
                 ub_dir_r[i] = (ub_r * 0.88 + ub_l * 0.12) * 0.82 * dir_ub * obj_imp_r;
 
-                // Overhead .2 Atmos & Cinema Hall FDN receive ONLY clean Ambient/Atmosphere (NEVER vocals!)
-                // Steered independently Left vs. Right by tracked Overhead objects (HL / HR)!
+                // Overhead .2 Atmos & Cinema Hall FDN (with per-stem 0%..200% upper-volume reverb sends!)
+                let rv = self.smooth_reverb_sends;
                 ht_in_l[i] = (al * 0.80 + bl_d * 0.42) * obj_ht_l;
                 ht_in_r[i] = (ar * 0.80 + br_d * 0.42) * obj_ht_r;
-                fdn_in_l[i] = al * 0.72 + bl_d * 0.48;
-                fdn_in_r[i] = ar * 0.72 + br_d * 0.48;
+                fdn_in_l[i] = vm * (0.45 * rv[0])
+                    + ub_l * (0.35 * rv[1])
+                    + fl_s * (0.42 * rv[2])
+                    + (al * 0.72 + bl_d * 0.48) * rv[3];
+                fdn_in_r[i] = vm * (0.45 * rv[0])
+                    + ub_r * (0.35 * rv[1])
+                    + fr_s * (0.42 * rv[2])
+                    + (ar * 0.72 + br_d * 0.48) * rv[3];
             }
         } else {
             // Fast Matrix fallback + Directional Upper-Bass (#7) + Stem Gains!

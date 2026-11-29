@@ -52,6 +52,7 @@ pub struct SavedSpatialSettings {
     pub volume_matched_ab: bool,
     pub output_gain_db: f32,
     pub stem_gains: [f32; 4],
+    pub stem_reverb_sends: [f32; 4],
     pub stem_mute: [bool; 4],
     pub stem_solo: [bool; 4],
     pub vocal_intimacy: f32,
@@ -102,6 +103,7 @@ impl SavedSpatialSettings {
             volume_matched_ab: p.volume_matched_ab,
             output_gain_db: p.output_gain_db,
             stem_gains: p.stem_mixer.gains,
+            stem_reverb_sends: p.stem_mixer.reverb_sends,
             stem_mute: p.stem_mixer.mute,
             stem_solo: p.stem_mixer.solo,
             vocal_intimacy: p.stem_mixer.vocal_intimacy,
@@ -146,6 +148,7 @@ impl SavedSpatialSettings {
         p.output_gain_db = self.output_gain_db.clamp(-12.0, 6.0);
         p.stem_mixer = StemMixerParams {
             gains: self.stem_gains,
+            reverb_sends: self.stem_reverb_sends.map(|v| v.clamp(0.0, 2.0)),
             mute: self.stem_mute,
             solo: self.stem_solo,
             vocal_intimacy: self.vocal_intimacy.clamp(0.0, 1.0),
