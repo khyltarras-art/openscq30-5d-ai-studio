@@ -4,6 +4,7 @@
 //! per-block heap allocations!
 
 use crate::audio_ai::{AiTelemetry, RealTimeAudioAi, SeparatorEngine, BLOCK_SIZE, N_BINS, N_FFT, SAMPLE_RATE};
+use crate::stemgen_rt::StemgenRtEngine;
 use num_complex::Complex32;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use std::f32::consts::PI;
@@ -256,7 +257,7 @@ impl Default for SpatialParams {
         let p = VSS_PRESETS[0];
         Self {
             enabled: true,
-            separator_engine: SeparatorEngine::ArcaneBandSplit,
+            separator_engine: SeparatorEngine::StemgenRt,
             preset_idx: 0,
             custom_hrir_name: None,
             ai_adaptive: p.ai_adaptive,
@@ -923,6 +924,15 @@ pub struct Spatial5DProcessor {
     last_preset_idx: usize,
     last_head_size: f32,
     custom_bank: Option<HrirBank>,
+    stemgen: Option<Box<StemgenRtEngine>>,
+    sg_sub_lp_l: f32,
+    sg_sub_lp_r: f32,
+    sg_ub_lp_l: f32,
+    sg_ub_lp_r: f32,
+    sg_ap_bl: f32,
+    sg_ap_br: f32,
+    sg_ht_lp_l: f32,
+    sg_ht_lp_r: f32,
 
     // Reusable scratch buffers
     stft_l: [f32; N_FFT],
@@ -1059,6 +1069,15 @@ impl Spatial5DProcessor {
             peak_r: 0.0,
             dsp_ms: 0.0,
             custom_bank: None,
+            stemgen: None,
+            sg_sub_lp_l: 0.0,
+            sg_sub_lp_r: 0.0,
+            sg_ub_lp_l: 0.0,
+            sg_ub_lp_r: 0.0,
+            sg_ap_bl: 0.0,
+            sg_ap_br: 0.0,
+            sg_ht_lp_l: 0.0,
+            sg_ht_lp_r: 0.0,
             stft_l: [0.0; N_FFT],
             stft_r: [0.0; N_FFT],
             win_l: [0.0; N_FFT],
@@ -1294,6 +1313,121 @@ impl Spatial5DProcessor {
             let dir_ub = p.directional_upper_bass.clamp(0.0, 1.0);
             let j_rot = Complex32::new(0.0, 1.0);
 
+            if p.separator_engine == SeparatorEngine::StemgenRt {
+                // REAL-TIME CAUSAL 4-STEM MUSIC AI (`StemgenRT`, 5.8 ms latency, exact mixture closure!)
+                let sg = self.stemgen.get_or_insert_with(|| Box::new(StemgenRtEngine::new()));
+                let mut sg_voc_l = [0.0f32; BLOCK_SIZE];
+                let mut sg_voc_r = [0.0f32; BLOCK_SIZE];
+                let mut sg_bass_l = [0.0f32; BLOCK_SIZE];
+                let mut sg_bass_r = [0.0f32; BLOCK_SIZE];
+                let mut sg_drum_l = [0.0f32; BLOCK_SIZE];
+                let mut sg_drum_r = [0.0f32; BLOCK_SIZE];
+                let mut sg_oth_l = [0.0f32; BLOCK_SIZE];
+                let mut sg_oth_r = [0.0f32; BLOCK_SIZE];
+                sg.process_block_48k(
+                    &ref_l, &ref_r,
+                    &mut sg_voc_l, &mut sg_voc_r,
+                    &mut sg_bass_l, &mut sg_bass_r,
+                    &mut sg_drum_l, &mut sg_drum_r,
+                    &mut sg_oth_l, &mut sg_oth_r,
+                );
+
+                // Compute real RMS stem meters for live UI VU bars + real stem-aware Auto-Dialogue Ducking!
+                let stem_rms = |a: &[f32; BLOCK_SIZE], b: &[f32; BLOCK_SIZE]| -> f32 {
+                    let s: f32 = a.iter().zip(b.iter()).map(|(x, y)| 0.5 * (x * x + y * y)).sum();
+                    (s / (BLOCK_SIZE as f32)).sqrt()
+                };
+                let r_v = stem_rms(&sg_voc_l, &sg_voc_r);
+                let r_b = stem_rms(&sg_bass_l, &sg_bass_r);
+                let r_d = stem_rms(&sg_drum_l, &sg_drum_r);
+                let r_o = stem_rms(&sg_oth_l, &sg_oth_r);
+                let r_tot = (r_v + r_b + r_d + r_o).max(1e-4);
+                self.ai.set_external_stems(r_v / r_tot, r_b / r_tot, r_d / r_tot, r_o / r_tot);
+
+                // 1-pole crossover alphas at 48 kHz: 65 Hz (sub mono) / 160 Hz (upper-bass) / 1800 Hz (height air)
+                let a65 = 1.0 - (-2.0 * PI * 65.0 / (SAMPLE_RATE as f32)).exp();
+                let a160 = 1.0 - (-2.0 * PI * 160.0 / (SAMPLE_RATE as f32)).exp();
+                let a_ht = 1.0 - (-2.0 * PI * 1800.0 / (SAMPLE_RATE as f32)).exp();
+
+                // Recompute precise per-stem ducking using TRUE StemgenRT vocal energy!
+                self.voc_duck_ema = 0.85 * self.voc_duck_ema + 0.15 * (r_v / r_tot);
+                let duck_real = 1.0 / (1.0 + sm.auto_dialogue_duck.clamp(0.0, 1.0) * 3.8 * self.voc_duck_ema);
+                let gv = eff_g[0] * night_voc_boost;
+                let gb = eff_g[1] * (0.45 + 0.55 * duck_real);
+                let gd = eff_g[2] * duck_real * if sm.cinema_night_mode { 1.0 + 0.22 * (night_voc_boost - 1.0) } else { 1.0 };
+                let go = eff_g[3] * duck_real;
+
+                for i in 0..BLOCK_SIZE {
+                    let vl = sg_voc_l[i] * gv;
+                    let vr = sg_voc_r[i] * gv;
+                    let vm = 0.5 * (vl + vr);
+                    let dl = sg_drum_l[i] * gd;
+                    let dr = sg_drum_r[i] * gd;
+                    let d_mid = 0.5 * (dl + dr);
+                    let d_side = 0.5 * (dl - dr);
+                    let ol = sg_oth_l[i] * go;
+                    let or = sg_oth_r[i] * go;
+                    let o_mid = 0.5 * (ol + or);
+                    let o_side = 0.5 * (ol - or);
+                    let ol_w = o_mid + o_side * width;
+                    let or_w = o_mid - o_side * width;
+                    let dl_w = d_mid + d_side * (0.85 + 0.35 * (width - 1.0));
+                    let dr_w = d_mid - d_side * (0.85 + 0.35 * (width - 1.0));
+
+                    // #7 Directional Upper-Bass directly on REAL stereo Bass stem!
+                    let bl_raw = sg_bass_l[i] * gb * lfe_gain;
+                    let br_raw = sg_bass_r[i] * gb * lfe_gain;
+                    self.sg_sub_lp_l += a65 * (bl_raw - self.sg_sub_lp_l);
+                    self.sg_sub_lp_r += a65 * (br_raw - self.sg_sub_lp_r);
+                    self.sg_ub_lp_l += a160 * (bl_raw - self.sg_ub_lp_l);
+                    self.sg_ub_lp_r += a160 * (br_raw - self.sg_ub_lp_r);
+                    let sub_mono = 0.5 * (self.sg_sub_lp_l + self.sg_sub_lp_r);
+                    let ub_l = self.sg_ub_lp_l - self.sg_sub_lp_l;
+                    let ub_r = self.sg_ub_lp_r - self.sg_sub_lp_r;
+                    let bass_hi_l = bl_raw - self.sg_ub_lp_l; // >160 Hz bass harmonics -> front stereo!
+                    let bass_hi_r = br_raw - self.sg_ub_lp_r;
+                    let ub_mono = 0.5 * (ub_l + ub_r);
+
+                    // 1st-order all-pass decorrelation for lush rear 360° wrap of Other (Music/Ambient)
+                    let r_in_l = ol_w * 0.62 + o_side * 0.48;
+                    let r_in_r = or_w * 0.62 - o_side * 0.48;
+                    let bl_d = -0.64 * r_in_l + self.sg_ap_bl;
+                    self.sg_ap_bl = r_in_l + 0.64 * bl_d;
+                    let br_d = -0.64 * r_in_r + self.sg_ap_br;
+                    self.sg_ap_br = r_in_r + 0.64 * br_d;
+
+                    // Overhead 5D Height air (>1.8 kHz of Other + crisp hi-hat air of Drums)
+                    let ht_src_l = ol_w * 0.78 + dl * 0.22;
+                    let ht_src_r = or_w * 0.78 + dr * 0.22;
+                    self.sg_ht_lp_l += a_ht * (ht_src_l - self.sg_ht_lp_l);
+                    self.sg_ht_lp_r += a_ht * (ht_src_r - self.sg_ht_lp_r);
+                    let ht_l = ht_src_l - self.sg_ht_lp_l;
+                    let ht_r = ht_src_r - self.sg_ht_lp_r;
+
+                    ch9[0][i] = dl_w * 0.96 + ol_w * 0.52 + vl * voc_bleed + bass_hi_l * 0.85 + ub_l * (0.35 * dir_ub);
+                    ch9[1][i] = dr_w * 0.96 + or_w * 0.52 + vr * voc_bleed + bass_hi_r * 0.85 + ub_r * (0.35 * dir_ub);
+                    ch9[2][i] = vm * fc_gain;
+                    ch9[3][i] = (d_side * 0.48 + ol_w * 0.58) * side_gain + 0.5 * (ub_l - ub_r) * (0.25 * dir_ub);
+                    ch9[4][i] = (-d_side * 0.48 + or_w * 0.58) * side_gain - 0.5 * (ub_l - ub_r) * (0.25 * dir_ub);
+                    ch9[5][i] = bl_d * rear_gain;
+                    ch9[6][i] = br_d * rear_gain;
+                    ch9[7][i] = ht_l * h_gain;
+                    ch9[8][i] = ht_r * h_gain;
+
+                    lfe_sig[i] = sub_mono + (1.0 - dir_ub) * ub_mono;
+                    ub_dir_l[i] = (ub_l * 0.86 + ub_r * 0.14) * (0.72 * dir_ub);
+                    ub_dir_r[i] = (ub_r * 0.86 + ub_l * 0.14) * (0.72 * dir_ub);
+
+                    if room_size > 0.01 {
+                        // Anti-smear reverb send: lush Other/Music + height, dry-protected Drums & Vocals!
+                        rev_l[i] = ol_w * 0.45 * side_gain + bl_d * 0.65 * rear_gain + ht_l * 0.45 * h_gain;
+                        rev_r[i] = or_w * 0.45 * side_gain + br_d * 0.65 * rear_gain + ht_r * 0.45 * h_gain;
+                    }
+                }
+            } else {
+                // Release StemgenRT threads cleanly when user switches to Eco engines!
+                self.stemgen = None;
+
             // Compute each virtual speaker spectrum & IFFT-OLA cleanly
             // 0: FL, 1: FR, 2: FC, 3: SL, 4: SR, 5: BL, 6: BR, 7: HL, 8: HR
             for spk in 0..9 {
@@ -1404,6 +1538,7 @@ impl Spatial5DProcessor {
                         self.ola_rev_r = or;
                     }
                 }
+            }
             }
         }
 

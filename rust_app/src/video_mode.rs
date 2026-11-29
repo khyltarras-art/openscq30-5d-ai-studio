@@ -20,6 +20,7 @@ use crate::gpu_vision::{
     CpuVisionEngine, GpuAccelMode, GpuVisionEngine, VideoSpaceWeights, GPU_H, GPU_W,
 };
 use crate::hrtf_vss::{build_preset_hrir_bank, load_hesuvi_wav_hrir, HrirBank, SpatialParams};
+use crate::stemgen_rt::StemgenRtEngine;
 use num_complex::Complex32;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use std::collections::{HashMap, HashSet};
@@ -114,16 +115,18 @@ const SCENE_HEIGHT_DRIVE: [f32; 7] = [0.24, 1.00, 0.72, 0.84, 0.80, 0.78, 1.05];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoAiEngine {
-    ArcaneBandSplit, // Causal 5.33 ms Moises-Light 4-Subband Complex Neural Separator
-    StemMaskNet,     // Causal 5.33 ms 24-ERB Neural Stem Separator
+    StemgenRt,       // Real Pre-Trained Causal 4-Stem Music AI (Drums/Bass/Vocals/Other • 5.8 ms!)
+    ArcaneBandSplit, // Ultra-Light 5.33 ms 4-Subband Complex Separator (Eco)
+    StemMaskNet,     // Ultra-Light 5.33 ms 24-ERB Spectral Separator (Eco)
     FastMatrix,      // Ultra-light zero-WOLA time-domain matrix (for A/B comparison)
 }
 
 impl VideoAiEngine {
     pub fn label(self) -> &'static str {
         match self {
-            Self::ArcaneBandSplit => "Arcane Band-Split (4-Stem AI)",
-            Self::StemMaskNet => "StemMaskNet (24-ERB AI)",
+            Self::StemgenRt => "StemgenRT (Real 4-Stem AI • 6 ms)",
+            Self::ArcaneBandSplit => "Arcane Band-Split (Eco)",
+            Self::StemMaskNet => "StemMaskNet (24-ERB Eco)",
             Self::FastMatrix => "Fast Matrix (No Audio AI)",
         }
     }
@@ -241,7 +244,7 @@ impl Default for VideoModeParams {
             auto_detect_popup: true,
             auto_gaming_mode: true,
             gpu_mode: GpuAccelMode::Auto, // Smart auto-detects best GPU on ANY PC (or CPU fallback)!
-            video_ai_engine: VideoAiEngine::ArcaneBandSplit,
+            video_ai_engine: VideoAiEngine::StemgenRt,
             hesuvi_profile: default_video_hesuvi_profile(),
             surround_strength: 0.90,
             room_body_tail: 0.88,
@@ -1973,6 +1976,7 @@ impl FastRng {
 // ==============================================================================
 pub struct VideoModeDsp {
     separator: Box<VideoArcaneSeparator>,
+    stemgen: Option<Box<StemgenRtEngine>>,
     hesuvi: Box<FullHesuvi7ChConvolver>,
     fdn: CinemaVelvetFdn,
 
@@ -2049,6 +2053,7 @@ impl VideoModeDsp {
     pub fn new(initial_profile: &str) -> Self {
         Self {
             separator: Box::new(VideoArcaneSeparator::new()),
+            stemgen: None,
             hesuvi: Box::new(FullHesuvi7ChConvolver::new(initial_profile)),
             fdn: CinemaVelvetFdn::new(),
             ht_notch: Biquad::peaking(8200.0, 2.2, -5.2),
@@ -2296,11 +2301,47 @@ impl VideoModeDsp {
             let mut amb_l = [0.0f32; VIDEO_BLOCK_SIZE];
             let mut amb_r = [0.0f32; VIDEO_BLOCK_SIZE];
 
-            self.separator.separate_block(
-                &in_l, &in_r, vparams.video_ai_engine,
-                &mut voc_m, &mut lfe_l, &mut lfe_r, &mut fg_l, &mut fg_r, &mut amb_l, &mut amb_r,
-            );
-            self.stem_levels = self.separator.stem_ema;
+            let used_stemgen = vparams.video_ai_engine == VideoAiEngine::StemgenRt;
+            if used_stemgen {
+                let sg = self.stemgen.get_or_insert_with(|| Box::new(StemgenRtEngine::new()));
+                let mut voc_l = [0.0f32; VIDEO_BLOCK_SIZE];
+                let mut voc_r = [0.0f32; VIDEO_BLOCK_SIZE];
+                sg.process_block_48k(
+                    &in_l, &in_r,
+                    &mut voc_l, &mut voc_r,
+                    &mut lfe_l, &mut lfe_r,
+                    &mut fg_l, &mut fg_r,
+                    &mut amb_l, &mut amb_r,
+                );
+                let mut e_v = 0.0f32;
+                let mut e_b = 0.0f32;
+                let mut e_d = 0.0f32;
+                let mut e_o = 0.0f32;
+                for i in 0..VIDEO_BLOCK_SIZE {
+                    voc_m[i] = 0.5 * (voc_l[i] + voc_r[i]);
+                    e_v += 0.5 * (voc_l[i] * voc_l[i] + voc_r[i] * voc_r[i]);
+                    e_b += 0.5 * (lfe_l[i] * lfe_l[i] + lfe_r[i] * lfe_r[i]);
+                    e_d += 0.5 * (fg_l[i] * fg_l[i] + fg_r[i] * fg_r[i]);
+                    e_o += 0.5 * (amb_l[i] * amb_l[i] + amb_r[i] * amb_r[i]);
+                }
+                let rv = (e_v / VIDEO_BLOCK_SIZE as f32).sqrt();
+                let rb = (e_b / VIDEO_BLOCK_SIZE as f32).sqrt();
+                let rd = (e_d / VIDEO_BLOCK_SIZE as f32).sqrt();
+                let ro = (e_o / VIDEO_BLOCK_SIZE as f32).sqrt();
+                let rt = (rv + rb + rd + ro).max(1e-4);
+                let cur = [rv / rt, rb / rt, rd / rt, ro / rt];
+                for s in 0..4 {
+                    self.stem_levels[s] = 0.72 * self.stem_levels[s] + 0.28 * cur[s];
+                }
+                self.separator.dialogue_presence = 0.80 * self.separator.dialogue_presence + 0.20 * cur[0];
+            } else {
+                self.stemgen = None;
+                self.separator.separate_block(
+                    &in_l, &in_r, vparams.video_ai_engine,
+                    &mut voc_m, &mut lfe_l, &mut lfe_r, &mut fg_l, &mut fg_r, &mut amb_l, &mut amb_r,
+                );
+                self.stem_levels = self.separator.stem_ema;
+            }
 
             let voc_anchor = 0.65 + 0.35 * (0.55 * vparams.dialogue_focus + 0.45 * sm.vocal_intimacy);
             let voc_bleed = (1.0 - voc_anchor) * 0.45;
@@ -2320,11 +2361,9 @@ impl VideoModeDsp {
                 let bl_raw = lfe_l[i] * lfe_scale;
                 let br_raw = lfe_r[i] * lfe_scale;
                 let (s65_l, s65_r) = self.sub_lp65.tick(bl_raw, br_raw);
-                // Extract true 65-160 Hz directional stereo rumble directly from input (in-phase, catches hard-panned booms!)
-                let (bp_h_l, bp_h_r) = self.ub_hp65.tick(in_l[i], in_r[i]);
-                let (ub_l0, ub_r0) = self.ub_lp160.tick(bp_h_l, bp_h_r);
-                let ub_l = ub_l0 * lfe_scale;
-                let ub_r = ub_r0 * lfe_scale;
+                let (ub_src_l, ub_src_r) = if used_stemgen { (bl_raw, br_raw) } else { (in_l[i] * lfe_scale, in_r[i] * lfe_scale) };
+                let (bp_h_l, bp_h_r) = self.ub_hp65.tick(ub_src_l, ub_src_r);
+                let (ub_l, ub_r) = self.ub_lp160.tick(bp_h_l, bp_h_r);
                 let deep_sub = 0.5 * (s65_l + s65_r); // < 65 Hz 100% phase-locked mono!
                 let ub_side = 0.5 * (ub_l - ub_r);
                 let ub_mono = 0.5 * (ub_l + ub_r);

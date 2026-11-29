@@ -5,6 +5,7 @@ mod gpu_vision;
 mod gui;
 mod hrtf_vss;
 mod openscq30;
+mod stemgen_rt;
 mod video_mode;
 mod vss_apo;
 mod wasapi_engine;
@@ -94,7 +95,7 @@ impl ApplicationHandler<HostEvent> for StudioHost {
         }
         let icon_rgba = generate_icon_rgba(64, TrayState::Live5d);
         let mut attrs = Window::default_attributes()
-            .with_title("OpenSCQ30 5D AI Studio v2.4 — Universal Spatial Audio & GPU Cinema")
+            .with_title("OpenSCQ30 5D AI Studio v2.5 — Real-Time 4-Stem AI & GPU Cinema")
             .with_inner_size(LogicalSize::new(1240.0, 820.0))
             .with_min_inner_size(LogicalSize::new(1020.0, 680.0))
             .with_visible(!self.start_minimized);
@@ -382,6 +383,7 @@ fn main() {
         let v_mat_ms = tv1.elapsed().as_secs_f64() * 1000.0 / (nv as f64);
 
         let nupols_check = video_mode::self_test_nupols_exactness();
+        let stemgen_check = stemgen_rt::self_test_stemgen_rt();
         let gpu_report = gpu_vision::self_test_gpu_vision_ai();
 
         // Verify #7 Directional Upper-Bass (<65 Hz Mono Punch vs 65-160 Hz Stereo Directional Rumble)
@@ -422,7 +424,8 @@ fn main() {
         );
 
         let msg = format!(
-            "RUST STEMMASKNET (24-ERB) + 5D DSP     : {:.3} ms / 10.67 ms ({:.1}% RT budget)\n\
+            "{stemgen_check}\n\
+             RUST STEMMASKNET (24-ERB) + 5D DSP     : {:.3} ms / 10.67 ms ({:.1}% RT budget)\n\
              RUST ARCANE BAND-SPLIT (Moises-Light)  : {:.3} ms / 10.67 ms ({:.1}% RT budget) | peak={:.3}\n\
              VIDEO CINEMA 7.1.2 ARCANE ({:<10}): {:.3} ms / 5.33 ms ({:.1}% RT budget) | {} taps ({:.1} ms) | peak={:.3}\n\
              VIDEO CINEMA 7.1.2 MATRIX ({:<10}): {:.3} ms / 5.33 ms ({:.1}% RT budget)\n\

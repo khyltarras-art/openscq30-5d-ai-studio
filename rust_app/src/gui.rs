@@ -880,7 +880,7 @@ impl StudioApp {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("OPENSCQ30").size(17.0).strong().color(TEXT_PRI));
                             ui.label(RichText::new("5D AI STUDIO").size(17.0).strong().color(CYAN));
-                            ui.label(RichText::new("RUST v2.4").size(11.0).strong().color(VIOLET));
+                            ui.label(RichText::new("RUST v2.5").size(11.0).strong().color(VIOLET));
                         });
                         if self.hw_snap.connected {
                             let name = if self.hw_snap.model == "SoundcoreA3959" { "Soundcore R50i NC (A3959)" } else { &self.hw_snap.model };
@@ -1314,8 +1314,9 @@ impl StudioApp {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Separator Engine:").strong().size(11.0).color(TEXT_MUT));
                             for (eng, lbl) in [
-                                (SeparatorEngine::ArcaneBandSplit, "⚡ Arcane Band-Split (Moises-Light)"),
-                                (SeparatorEngine::StemMaskNet, "🎛 StemMaskNet (24-ERB)"),
+                                (SeparatorEngine::StemgenRt, "🏆 StemgenRT (Real 4-Stem AI • 6 ms)"),
+                                (SeparatorEngine::ArcaneBandSplit, "⚡ Arcane (Eco)"),
+                                (SeparatorEngine::StemMaskNet, "🎛 StemMaskNet (Eco)"),
                             ] {
                                 let sel = self.params.separator_engine == eng;
                                 if ui.add(
@@ -1366,13 +1367,13 @@ impl StudioApp {
                             });
 
                             egui::Frame::NONE.fill(BG_PANEL).corner_radius(CornerRadius::same(8)).inner_margin(8.0).show(&mut cols[1], |ui| {
-                                ui.label(RichText::new("StemMaskNet (24-ERB Neural Objects)").strong().size(11.5).color(TEXT_PRI));
+                                ui.label(RichText::new(self.params.separator_engine.label()).strong().size(11.5).color(TEXT_PRI));
                                 ui.add_space(4.0);
                                 let stems = [
-                                    ("Vocals → Center", ai.stem_vocal, CYAN),
-                                    ("Sub-Bass → LFE", ai.stem_lfe, AMBER),
-                                    ("Direct → Front/Side", ai.stem_foreground, GREEN),
-                                    ("Halo → Rear/5D", ai.stem_ambient, VIOLET),
+                                    ("Vocals → Center", ai.stem_vocal, GREEN),
+                                    ("Bass → LFE / Sub", ai.stem_lfe, AMBER),
+                                    ("Drums → Punch/Side", ai.stem_foreground, CYAN),
+                                    ("Other → 360° / 5D", ai.stem_ambient, VIOLET),
                                 ];
                                 for (lbl, val, col) in stems {
                                     let v = if live_sig { (val * 1.4).clamp(0.0, 1.0) } else { 0.0 };
@@ -2156,7 +2157,8 @@ impl StudioApp {
                     ui.label(RichText::new("Audio AI:").strong().size(11.0).color(VIOLET));
                     let mut eng_ch = false;
                     for (eng, short_lbl) in [
-                        (VideoAiEngine::ArcaneBandSplit, "⚡ Arcane 4-Stem"),
+                        (VideoAiEngine::StemgenRt, "🏆 StemgenRT (Real 4-Stem • 6ms)"),
+                        (VideoAiEngine::ArcaneBandSplit, "⚡ Arcane (Eco)"),
                         (VideoAiEngine::StemMaskNet, "🎛 StemMaskNet"),
                         (VideoAiEngine::FastMatrix, "Fast Matrix"),
                     ] {
@@ -2495,10 +2497,10 @@ impl StudioApp {
             };
             let eff = self.params.stem_mixer.effective_gains();
             let labels = [
-                ("Vocal / Dialogue", GREEN),
-                ("Sub-LFE / Bass", AMBER),
-                ("Foreground / SFX", CYAN),
-                ("Ambient / Music", VIOLET),
+                ("🎤 Vocal / Dialogue", GREEN),
+                ("🔊 Bass / Sub-LFE", AMBER),
+                ("🥁 Drums / SFX", CYAN),
+                ("🌌 Music / Other", VIOLET),
             ];
             for i in 0..4 {
                 let (name, col) = labels[i];
