@@ -1701,18 +1701,21 @@ struct ScnetSharedRing {
     in_r: std::collections::VecDeque<f32>,
     // Separated 4 stems @ 48 kHz ready for playback: [Drums, Bass, Vocals, Other] (ordered to match StemgenRT!)
     out_stems: [std::collections::VecDeque<(f32, f32)>; 4],
-    // Fallback dry delay queue during initial ~1.5 s warmup fill
-    dry_fallback: std::collections::VecDeque<(f32, f32)>,
     sleeping: bool,
     stop: bool,
+    /// Set true if this CPU cannot sustain SCNet < 1.0x RT -> cleanly falls back to StemgenRT FP16 (zero jumps/tears!)
+    too_slow_for_rt: bool,
     last_infer_ms: f32,
 }
 
-/// Asynchronous Live Studio SCNet Engine (zero audio-thread stalls + Smart Silence Auto-Sleep!).
+/// Asynchronous Live Studio SCNet Engine (zero audio-thread stalls + real-time deadline protection!).
 /// Stem order matches `StemgenRtEngine`: `[0: Drums, 1: Bass, 2: Vocals, 3: Other]`!
 pub struct ScnetLiveEngine {
     shared: Arc<(Mutex<ScnetSharedRing>, Condvar)>,
     worker: Option<JoinHandle<()>>,
+    fallback: crate::stemgen_rt::StemgenRtEngine,
+    streaming_scnet: bool,
+    scnet_mix: f32, // Click-free 16 ms crossfade between StemgenRT fallback (0.0) & SCNet stream (1.0)
     silence_samples: usize,
     is_sleeping: bool,
     // Fractional 48 kHz -> 44.1 kHz input resampler state
@@ -1727,9 +1730,9 @@ impl ScnetLiveEngine {
                 in_l: std::collections::VecDeque::with_capacity(LIVE_WIN_44K * 2),
                 in_r: std::collections::VecDeque::with_capacity(LIVE_WIN_44K * 2),
                 out_stems: std::array::from_fn(|_| std::collections::VecDeque::with_capacity(96_000)),
-                dry_fallback: std::collections::VecDeque::with_capacity(96_000),
                 sleeping: false,
                 stop: false,
+                too_slow_for_rt: false,
                 last_infer_ms: 0.0,
             }),
             Condvar::new(),
@@ -1743,6 +1746,9 @@ impl ScnetLiveEngine {
         Self {
             shared,
             worker,
+            fallback: crate::stemgen_rt::StemgenRtEngine::new(),
+            streaming_scnet: false,
+            scnet_mix: 0.0,
             silence_samples: 0,
             is_sleeping: false,
             rs_in_pos: 0.0,
@@ -1776,18 +1782,25 @@ impl ScnetLiveEngine {
         other_r: &mut [f32],
     ) {
         let n = in_l.len().min(in_r.len());
-        // Smart Silence Auto-Sleep detection (-70 dBFS = 0.000316 peak)
+        // Smart Silence Auto-Sleep detection (-80 dBFS for 1.0 s -> 0% CPU, zero false fade resets!)
         let mut peak = 0.0f32;
         for i in 0..n {
             peak = peak.max(in_l[i].abs()).max(in_r[i].abs());
         }
-        if peak < 3.2e-4 {
+        if peak < 1.0e-4 {
             self.silence_samples = self.silence_samples.saturating_add(n);
-            if self.silence_samples >= 24_000 {
+            if self.silence_samples >= 48_000 {
                 if !self.is_sleeping {
                     self.is_sleeping = true;
-                    if let Ok(mut g) = self.shared.0.lock() {
+                    self.streaming_scnet = false;
+                    self.scnet_mix = 0.0;
+                    if let Ok(mut g) = self.shared.0.try_lock() {
                         g.sleeping = true;
+                        g.in_l.clear();
+                        g.in_r.clear();
+                        for s in &mut g.out_stems {
+                            s.clear();
+                        }
                     }
                 }
                 voc_l[..n].fill(0.0);
@@ -1804,83 +1817,130 @@ impl ScnetLiveEngine {
             self.silence_samples = 0;
             if self.is_sleeping {
                 self.is_sleeping = false;
-                if let Ok(mut g) = self.shared.0.lock() {
+                if let Ok(mut g) = self.shared.0.try_lock() {
                     g.sleeping = false;
                     self.shared.1.notify_one();
                 }
             }
         }
 
-        // Linear-sinc downsample 48 kHz -> 44.1 kHz into worker queue & pop ready 48 kHz stems
+        // Non-blocking lock: NEVER stall the real-time WASAPI audio thread!
         let step_in = 48_000.0f64 / (SCNET_SR as f64); // 1.08843537...
-        let mut pushed_44k = false;
+        let mut use_scnet_now = false;
+        let mut sc_d_l = [0.0f32; 512];
+        let mut sc_d_r = [0.0f32; 512];
+        let mut sc_b_l = [0.0f32; 512];
+        let mut sc_b_r = [0.0f32; 512];
+        let mut sc_v_l = [0.0f32; 512];
+        let mut sc_v_r = [0.0f32; 512];
+        let mut sc_o_l = [0.0f32; 512];
+        let mut sc_o_r = [0.0f32; 512];
 
-        if let Ok(mut g) = self.shared.0.lock() {
-            // Keep dry fallback bounded
-            for i in 0..n {
-                g.dry_fallback.push_back((in_l[i], in_r[i]));
-                if g.dry_fallback.len() > 80_000 {
-                    g.dry_fallback.pop_front();
+        if let Ok(mut g) = self.shared.0.try_lock() {
+            if !g.too_slow_for_rt {
+                // Feed 48 kHz -> 44.1 kHz into worker ring
+                let mut pos = self.rs_in_pos;
+                let mut pushed_44k = false;
+                while pos < (n as f64) {
+                    let i0 = pos.floor() as isize;
+                    let frac = (pos - (i0 as f64)) as f32;
+                    let (l0, r0) = if i0 < 0 { self.prev_in } else { (in_l[i0 as usize], in_r[i0 as usize]) };
+                    let i1 = (i0 + 1).min((n as isize) - 1) as usize;
+                    let (l1, r1) = (in_l[i1], in_r[i1]);
+                    g.in_l.push_back(l0 + (l1 - l0) * frac);
+                    g.in_r.push_back(r0 + (r1 - r0) * frac);
+                    pos += step_in;
+                    pushed_44k = true;
                 }
-            }
+                self.rs_in_pos = pos - (n as f64);
+                if n > 0 {
+                    self.prev_in = (in_l[n - 1], in_r[n - 1]);
+                }
+                while g.in_l.len() > LIVE_WIN_44K * 2 {
+                    g.in_l.pop_front();
+                    g.in_r.pop_front();
+                }
+                if pushed_44k && g.in_l.len() >= LIVE_WIN_44K {
+                    self.shared.1.notify_one();
+                }
 
-            // Downsample 48k -> 44.1k
-            let mut pos = self.rs_in_pos;
-            while pos < (n as f64) {
-                let i0 = pos.floor() as isize;
-                let frac = (pos - (i0 as f64)) as f32;
-                let (l0, r0) = if i0 < 0 { self.prev_in } else { (in_l[i0 as usize], in_r[i0 as usize]) };
-                let i1 = (i0 + 1).min((n as isize) - 1) as usize;
-                let (l1, r1) = (in_l[i1], in_r[i1]);
-                g.in_l.push_back(l0 + (l1 - l0) * frac);
-                g.in_r.push_back(r0 + (r1 - r0) * frac);
-                pos += step_in;
-                pushed_44k = true;
-            }
-            self.rs_in_pos = pos - (n as f64);
-            if n > 0 {
-                self.prev_in = (in_l[n - 1], in_r[n - 1]);
-            }
+                // Require a solid 1.0 s continuous cushion (48,000 samples) before switching to SCNet!
+                // If SCNet ever underruns after streaming started, permanently lock to StemgenRT fallback
+                // so playback NEVER jumps backward/forward or replays random clips!
+                let avail = g.out_stems[0].len();
+                if !self.streaming_scnet {
+                    if avail >= 48_000 {
+                        self.streaming_scnet = true;
+                    }
+                } else if avail < n {
+                    self.streaming_scnet = false;
+                    g.too_slow_for_rt = true;
+                    g.in_l.clear();
+                    g.in_r.clear();
+                    for s in &mut g.out_stems {
+                        s.clear();
+                    }
+                }
 
-            // Latency cap if CPU fell behind
-            while g.in_l.len() > LIVE_WIN_44K * 2 {
-                g.in_l.pop_front();
-                g.in_r.pop_front();
-            }
-
-            if pushed_44k && g.in_l.len() >= LIVE_WIN_44K {
-                self.shared.1.notify_one();
-            }
-
-            // Pop separated 4 stems ([0:Drums, 1:Bass, 2:Vocals, 3:Other] inside shared.out_stems!)
-            let avail = g.out_stems[0].len();
-            if avail >= n {
-                for i in 0..n {
-                    let (dl, dr) = g.out_stems[0].pop_front().unwrap_or((0.0, 0.0));
-                    let (bl, br) = g.out_stems[1].pop_front().unwrap_or((0.0, 0.0));
-                    let (vl, vr) = g.out_stems[2].pop_front().unwrap_or((0.0, 0.0));
-                    let (ol, or) = g.out_stems[3].pop_front().unwrap_or((0.0, 0.0));
-                    drums_l[i] = dl;
-                    drums_r[i] = dr;
-                    bass_l[i] = bl;
-                    bass_r[i] = br;
-                    voc_l[i] = vl;
-                    voc_r[i] = vr;
-                    other_l[i] = ol;
-                    other_r[i] = or;
+                if self.streaming_scnet && avail >= n && n <= 512 {
+                    for i in 0..n {
+                        let (dl, dr) = g.out_stems[0].pop_front().unwrap_or((0.0, 0.0));
+                        let (bl, br) = g.out_stems[1].pop_front().unwrap_or((0.0, 0.0));
+                        let (vl, vr) = g.out_stems[2].pop_front().unwrap_or((0.0, 0.0));
+                        let (ol, or) = g.out_stems[3].pop_front().unwrap_or((0.0, 0.0));
+                        sc_d_l[i] = dl; sc_d_r[i] = dr;
+                        sc_b_l[i] = bl; sc_b_r[i] = br;
+                        sc_v_l[i] = vl; sc_v_r[i] = vr;
+                        sc_o_l[i] = ol; sc_o_r[i] = or;
+                    }
+                    use_scnet_now = true;
                 }
             } else {
-                // Initial ~1.5s warmup passthrough so music plays seamlessly while first SCNet chunk computes!
-                for i in 0..n {
-                    drums_l[i] = 0.0;
-                    drums_r[i] = 0.0;
-                    bass_l[i] = 0.0;
-                    bass_r[i] = 0.0;
-                    voc_l[i] = 0.0;
-                    voc_r[i] = 0.0;
-                    other_l[i] = in_l[i];
-                    other_r[i] = in_r[i];
+                self.streaming_scnet = false;
+            }
+        }
+
+        // Smooth 16 ms crossfade between real-time StemgenRT FP16 fallback (0.0) & continuous SCNet (1.0)
+        if use_scnet_now && self.scnet_mix >= 0.999 {
+            voc_l[..n].copy_from_slice(&sc_v_l[..n]);
+            voc_r[..n].copy_from_slice(&sc_v_r[..n]);
+            bass_l[..n].copy_from_slice(&sc_b_l[..n]);
+            bass_r[..n].copy_from_slice(&sc_b_r[..n]);
+            drums_l[..n].copy_from_slice(&sc_d_l[..n]);
+            drums_r[..n].copy_from_slice(&sc_d_r[..n]);
+            other_l[..n].copy_from_slice(&sc_o_l[..n]);
+            other_r[..n].copy_from_slice(&sc_o_r[..n]);
+            return;
+        }
+
+        // Compute real-time 5.8 ms StemgenRT FP16 stems during warmup, crossfade, or RT-protected fallback!
+        self.fallback.process_block_48k(
+            &in_l[..n], &in_r[..n],
+            &mut voc_l[..n], &mut voc_r[..n],
+            &mut bass_l[..n], &mut bass_r[..n],
+            &mut drums_l[..n], &mut drums_r[..n],
+            &mut other_l[..n], &mut other_r[..n],
+        );
+
+        let target_m = if use_scnet_now { 1.0f32 } else { 0.0f32 };
+        if use_scnet_now || self.scnet_mix > 0.001 {
+            let step = 1.0 / 768.0; // ~16 ms click-free linear crossfade
+            for i in 0..n {
+                if self.scnet_mix < target_m {
+                    self.scnet_mix = (self.scnet_mix + step).min(target_m);
+                } else if self.scnet_mix > target_m {
+                    self.scnet_mix = (self.scnet_mix - step).max(target_m);
                 }
+                let a = self.scnet_mix;
+                let b = 1.0 - a;
+                voc_l[i] = voc_l[i] * b + sc_v_l[i] * a;
+                voc_r[i] = voc_r[i] * b + sc_v_r[i] * a;
+                bass_l[i] = bass_l[i] * b + sc_b_l[i] * a;
+                bass_r[i] = bass_r[i] * b + sc_b_r[i] * a;
+                drums_l[i] = drums_l[i] * b + sc_d_l[i] * a;
+                drums_r[i] = drums_r[i] * b + sc_d_r[i] * a;
+                other_l[i] = other_l[i] * b + sc_o_l[i] * a;
+                other_r[i] = other_r[i] * b + sc_o_r[i] * a;
             }
         }
     }
@@ -1899,8 +1959,17 @@ impl Drop for ScnetLiveEngine {
 }
 
 fn scnet_live_worker(shared: Arc<(Mutex<ScnetSharedRing>, Condvar)>) {
+    // Keep SCNet background worker below normal priority so it NEVER starves WASAPI audio!
+    unsafe {
+        let h = windows::Win32::System::Threading::GetCurrentThread();
+        let _ = windows::Win32::System::Threading::SetThreadPriority(
+            h,
+            windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+        );
+    }
     let model = ScnetModel::global().clone();
-    let threads = std::thread::available_parallelism().map(|n| n.get().min(4)).unwrap_or(2);
+    let threads = std::thread::available_parallelism().map(|n| n.get().saturating_sub(1).clamp(1, 4)).unwrap_or(2);
+    let hop_budget_ms = (LIVE_HOP_44K as f32) * 1000.0 / (SCNET_SR as f32); // 743.0 ms real-time budget!
     // 50% Hann OLA crossfade window (exact COLA for 50% overlap!)
     let mut hann = vec![0.0f32; LIVE_WIN_44K];
     for i in 0..LIVE_WIN_44K {
@@ -1915,7 +1984,7 @@ fn scnet_live_worker(shared: Arc<(Mutex<ScnetSharedRing>, Condvar)>) {
     loop {
         {
             let mut g = shared.0.lock().unwrap();
-            while !g.stop && (g.sleeping || g.in_l.len() < LIVE_WIN_44K) {
+            while !g.stop && (g.sleeping || g.too_slow_for_rt || g.in_l.len() < LIVE_WIN_44K) {
                 g = shared.1.wait(g).unwrap();
             }
             if g.stop {
@@ -1932,6 +2001,21 @@ fn scnet_live_worker(shared: Arc<(Mutex<ScnetSharedRing>, Condvar)>) {
         let t0 = Instant::now();
         let separated = model.separate_chunk(&win_l, &win_r, threads);
         let infer_ms = t0.elapsed().as_secs_f32() * 1000.0;
+
+        // Real-time deadline guard: if CPU took > 105% of hop budget, switch cleanly to StemgenRT fallback
+        // instead of pushing stale delayed chunks that cause random audio replays/jumps!
+        if infer_ms > hop_budget_ms * 1.05 {
+            if let Ok(mut g) = shared.0.lock() {
+                g.last_infer_ms = infer_ms;
+                g.too_slow_for_rt = true;
+                g.in_l.clear();
+                g.in_r.clear();
+                for s in &mut g.out_stems {
+                    s.clear();
+                }
+            }
+            continue;
+        }
 
         // Re-order SCNet [0:Drums, 1:Bass, 2:Other, 3:Vocals] -> Engine [0:Drums, 1:Bass, 2:Vocals, 3:Other]!
         let map_idx = [0usize, 1, 3, 2];

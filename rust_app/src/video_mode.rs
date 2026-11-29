@@ -703,6 +703,14 @@ fn run_vision_ai_loop(
     gpu_mode_atomic: Arc<AtomicU8>,
     stop: Arc<AtomicBool>,
 ) {
+    // Keep Vision AI thread below normal priority so it NEVER preempts real-time audio DSP!
+    unsafe {
+        let h = windows::Win32::System::Threading::GetCurrentThread();
+        let _ = windows::Win32::System::Threading::SetThreadPriority(
+            h,
+            windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+        );
+    }
     let weights = VideoSpaceWeights::load();
     let mut cpu_engine = CpuVisionEngine::new(GPU_W, GPU_H, weights.clone());
     let mut gpu_engine: Option<GpuVisionEngine> = None;

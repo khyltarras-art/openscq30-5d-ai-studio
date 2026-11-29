@@ -1495,14 +1495,14 @@ impl StemgenRtEngine {
         other_r: &mut [f32],
     ) {
         let n = in_l.len();
-        // 0. Smart Silence Auto-Sleep (< -70 dBFS for > 0.5 s -> 0.0% CPU, instant <1 ms wake!)
+        // 0. Smart Silence Auto-Sleep (< -80 dBFS for > 1.0 s -> 0.0% CPU, never triggers on quiet fades!)
         let mut peak = 0.0f32;
         for i in 0..n {
             peak = peak.max(in_l[i].abs()).max(in_r[i].abs());
         }
-        if peak < 3.2e-4 {
+        if peak < 1.0e-4 {
             self.silence_samples = self.silence_samples.saturating_add(n);
-            if self.silence_samples >= 24_000 {
+            if self.silence_samples >= 48_000 {
                 self.sleeping = true;
                 voc_l[..n].fill(0.0);
                 voc_r[..n].fill(0.0);

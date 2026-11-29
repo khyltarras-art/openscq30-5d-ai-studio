@@ -1048,7 +1048,7 @@ impl StudioApp {
                                 .corner_radius(R_CTRL)
                                 .inner_margin(egui::Margin::symmetric(5, 1))
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new("v3.1").monospace().size(9.8).color(WHITE));
+                                    ui.label(RichText::new("v3.1.1").monospace().size(9.8).color(WHITE));
                                 });
                             if active_audio && self.telemetry.ai_sleeping {
                                 ui.add_space(6.0);

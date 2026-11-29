@@ -646,20 +646,20 @@ unsafe fn write_stereo_to_render(
     }
 }
 
-/// Stateful 16-Tap Blackman-Windowed Sinc Anti-Aliasing Resampler (`192 kHz` / `96 kHz` / `44.1 kHz` <-> `48 kHz`!).
-/// Eliminates box-filter HF rolloff and aliasing fold-back on high-rate VB-Cable / audiophile DACs
-/// with zero boundary clicks across WASAPI packet edges!
+/// Ultra-Fast Polyphase 16-Tap Blackman-Windowed Sinc Anti-Aliasing Resampler (`192/96/44.1 kHz <-> 48 kHz`).
+/// Precomputes a 256-phase `16 KB` L1-resident LUT ONCE in `new()` -> ZERO `sin/cos` calls on the audio thread!
 struct SincResampler {
     ch: usize,
-    ratio: f64,   // in_sr / out_sr
-    cutoff: f32,  // anti-aliasing Nyquist cutoff (<= 0.92 * min(1, 1/ratio))
-    pos: f64,     // fractional cursor in `hist` frames
-    hist: Vec<f32>, // interleaved ring history
+    ratio: f64,                   // in_sr / out_sr
+    pos: f64,                     // fractional cursor in `hist` frames
+    hist: Vec<f32>,               // interleaved ring history
+    table: Box<[[f32; 16]; 256]>, // 256 fractional phases x 16 taps (16 KB, zero runtime trig!)
 }
 
 impl SincResampler {
     const TAPS: usize = 16;
     const HALF: isize = 8; // taps cover [-7 .. +8] around floor(pos)
+    const PHASES: usize = 256;
 
     fn new(ch: usize, orig_sr: u32, target_sr: u32) -> Self {
         let ratio = (orig_sr.max(1) as f64) / (target_sr.max(1) as f64);
@@ -668,46 +668,20 @@ impl SincResampler {
         } else {
             0.96f32
         };
-        // Pre-seed HALF zero frames of causal history so initial frames interpolate cleanly
-        Self {
-            ch: ch.max(1),
-            ratio,
-            cutoff,
-            pos: Self::HALF as f64,
-            hist: vec![0.0f32; (Self::HALF as usize) * ch.max(1)],
-        }
-    }
-
-    fn process(&mut self, src: &[f32], out: &mut Vec<f32>) {
-        if src.is_empty() {
-            return;
-        }
-        self.hist.extend_from_slice(src);
-        let total_frames = self.hist.len() / self.ch;
-        let max_pos = (total_frames as isize) - Self::HALF;
-        if max_pos <= 0 {
-            return;
-        }
-        let max_pos_f = max_pos as f64;
-        let ch = self.ch;
-        let fc = self.cutoff;
         let taps_f = Self::TAPS as f32;
-
-        while self.pos < max_pos_f {
-            let base = self.pos.floor() as isize;
-            let frac = (self.pos - (base as f64)) as f32;
-            let mut weights = [0.0f32; Self::TAPS];
+        let mut table = Box::new([[0.0f32; Self::TAPS]; Self::PHASES]);
+        for p in 0..Self::PHASES {
+            let frac = (p as f32) / (Self::PHASES as f32);
             let mut wsum = 0.0f32;
             for k in 0..Self::TAPS {
                 let offset = (k as isize) - (Self::HALF - 1); // -7 .. +8
                 let x = (offset as f32) - frac;
                 let sinc = if x.abs() < 1e-5 {
-                    fc
+                    cutoff
                 } else {
-                    let px = PI * fc * x;
+                    let px = PI * cutoff * x;
                     px.sin() / (PI * x)
                 };
-                // Blackman window over [-HALF .. +HALF] (74 dB stopband rejection!)
                 let u = ((k as f32) + 0.5 - frac) / taps_f;
                 let win = if (0.0..=1.0).contains(&u) {
                     0.42 - 0.5 * (2.0 * PI * u).cos() + 0.08 * (4.0 * PI * u).cos()
@@ -715,22 +689,77 @@ impl SincResampler {
                     0.0
                 };
                 let w = sinc * win;
-                weights[k] = w;
+                table[p][k] = w;
                 wsum += w;
             }
             let inv_sum = if wsum.abs() > 1e-6 { 1.0 / wsum } else { 1.0 };
-            for w in &mut weights {
-                *w *= inv_sum;
-            }
-
-            let out_base = out.len();
-            out.resize(out_base + ch, 0.0);
             for k in 0..Self::TAPS {
-                let frame_idx = (base + (k as isize) - (Self::HALF - 1)) as usize;
-                let w = weights[k];
-                let s_off = frame_idx * ch;
-                for c in 0..ch {
-                    out[out_base + c] += self.hist[s_off + c] * w;
+                table[p][k] *= inv_sum;
+            }
+        }
+        Self {
+            ch: ch.max(1),
+            ratio,
+            pos: Self::HALF as f64,
+            hist: vec![0.0f32; (Self::HALF as usize) * ch.max(1)],
+            table,
+        }
+    }
+
+    fn process_zeros(&mut self, n_in_frames: usize, out: &mut Vec<f32>) {
+        if n_in_frames == 0 {
+            return;
+        }
+        let prev_len = self.hist.len();
+        self.hist.resize(prev_len + n_in_frames * self.ch, 0.0);
+        self.process_internal(out);
+    }
+
+    fn process(&mut self, src: &[f32], out: &mut Vec<f32>) {
+        if src.is_empty() {
+            return;
+        }
+        self.hist.extend_from_slice(src);
+        self.process_internal(out);
+    }
+
+    fn process_internal(&mut self, out: &mut Vec<f32>) {
+        let ch = self.ch;
+        let total_frames = self.hist.len() / ch;
+        let max_pos = (total_frames as isize) - Self::HALF;
+        if max_pos <= 0 {
+            return;
+        }
+        let max_pos_f = max_pos as f64;
+
+        while self.pos < max_pos_f {
+            let base = self.pos.floor() as isize;
+            let frac = (self.pos - (base as f64)) as f32;
+            let phase = ((frac * (Self::PHASES as f32)).round() as usize).min(Self::PHASES - 1);
+            let weights = &self.table[phase];
+            let first_frame = (base - (Self::HALF - 1)) as usize;
+
+            if ch == 2 {
+                let mut acc_l = 0.0f32;
+                let mut acc_r = 0.0f32;
+                let base_idx = first_frame * 2;
+                for k in 0..Self::TAPS {
+                    let w = weights[k];
+                    let s_off = base_idx + k * 2;
+                    acc_l += self.hist[s_off] * w;
+                    acc_r += self.hist[s_off + 1] * w;
+                }
+                out.push(acc_l);
+                out.push(acc_r);
+            } else {
+                let out_base = out.len();
+                out.resize(out_base + ch, 0.0);
+                for k in 0..Self::TAPS {
+                    let w = weights[k];
+                    let s_off = (first_frame + k) * ch;
+                    for c in 0..ch {
+                        out[out_base + c] += self.hist[s_off + c] * w;
+                    }
                 }
             }
             self.pos += self.ratio;
@@ -775,13 +804,20 @@ fn run_wasapi_live_loop(
         let (ka_ac, ka_rc, ka_ch, _ka_sr, ka_buf) = open_render_client(&sink_dev, 50)?;
         // 2. Loopback capture on virtual sink
         let (lb_ac, lb_cc, cap_ch, cap_sr) = open_loopback_client(&sink_dev, 50)?;
-        // 3. Render stream on physical output headset (supports both 2ch AND 8ch endpoints!)
-        let (out_ac, out_rc, out_ch, out_sr, out_buf) = open_render_client(&out_dev, 64)?;
+        // 3. Render stream on physical output headset (80 ms ring buffer for rock-solid Bluetooth A2DP!)
+        let (out_ac, out_rc, out_ch, out_sr, out_buf) = open_render_client(&out_dev, 80)?;
 
-        // Pre-fill silence on keepalive & start all 3
+        // Pre-fill silence on keepalive + 18 ms Bluetooth cushion on output BEFORE Start() -> zero startup clicks!
         if let Ok(p) = ka_rc.GetBuffer(ka_buf) {
             std::ptr::write_bytes(p, 0, (ka_buf as usize) * (ka_ch as usize) * 4);
             let _ = ka_rc.ReleaseBuffer(ka_buf, 0);
+        }
+        let prime_frames = ((out_sr as usize * 18) / 1000).min(out_buf as usize / 2) as u32;
+        if prime_frames > 0 {
+            if let Ok(p) = out_rc.GetBuffer(prime_frames) {
+                std::ptr::write_bytes(p, 0, (prime_frames as usize) * (out_ch as usize) * 4);
+                let _ = out_rc.ReleaseBuffer(prime_frames, 0);
+            }
         }
         ka_ac.Start().map_err(|e| format!("ka Start: {e}"))?;
         lb_ac.Start().map_err(|e| format!("lb Start: {e}"))?;
@@ -791,12 +827,16 @@ fn run_wasapi_live_loop(
         let mut cap_rs = SincResampler::new(cap_ch as usize, cap_sr, SAMPLE_RATE as u32);
         let mut out_rs = SincResampler::new(2, SAMPLE_RATE as u32, out_sr);
         let mut out_rs_buf: Vec<f32> = Vec::with_capacity(BLOCK_SIZE * 4);
-        let mut accum: Vec<f32> = Vec::with_capacity(BLOCK_SIZE * (cap_ch as usize) * 4);
+        let mut drift_buf: Vec<f32> = Vec::with_capacity((BLOCK_SIZE + 4) * 2);
+        let mut accum: Vec<f32> = Vec::with_capacity(BLOCK_SIZE * (cap_ch as usize) * 16);
         let mut out_blk = [0.0f32; BLOCK_SIZE * 2];
         let mut tel_div = 0u32;
         let mut underruns = 0u32;
-        let mut buf_fill_ema = 16.0f32;
+        let mut drift_trims = 0u32;
+        let mut buf_fill_ema = 18.0f32;
         let mut started_writing = false;
+        let high_pad_frames = ((out_sr as usize * 38) / 1000) as u32; // > 38 ms -> gentle -1 frame trim
+        let low_pad_frames = ((out_sr as usize * 12) / 1000) as u32;  // < 12 ms -> gentle +1 frame pad
 
         while !stop.load(Ordering::Relaxed) {
             // Keep virtual sink clock alive with zero packets
@@ -822,13 +862,12 @@ fn run_wasapi_live_loop(
                     let nf = num_frames as usize;
                     let ch = cap_ch as usize;
                     if (flags & 0x2) != 0 || data_ptr.is_null() {
-                        // AUDCLNT_BUFFERFLAGS_SILENT (scale frame count when cap_sr != 48 kHz!)
-                        let nf_48 = if cap_sr == SAMPLE_RATE as u32 {
-                            nf
+                        // AUDCLNT_BUFFERFLAGS_SILENT: flush cleanly through resampler when cap_sr != 48 kHz!
+                        if cap_sr == SAMPLE_RATE as u32 {
+                            accum.resize(accum.len() + nf * ch, 0.0);
                         } else {
-                            ((nf as f64) * (SAMPLE_RATE as f64) / (cap_sr.max(1) as f64)).round().max(1.0) as usize
-                        };
-                        accum.resize(accum.len() + nf_48 * ch, 0.0);
+                            cap_rs.process_zeros(nf, &mut accum);
+                        }
                     } else {
                         let slice = std::slice::from_raw_parts(data_ptr as *const f32, nf * ch);
                         if cap_sr == SAMPLE_RATE as u32 {
@@ -843,10 +882,14 @@ fn run_wasapi_live_loop(
                 }
             }
 
-            // Sync UI parameters, AutoEq profile, OpenTrack Head-Tracking, & pending HRIR/SOFA bank cleanly
-            let pending_hrir = shared.pending_hrir.lock().ok().and_then(|mut g| g.take());
-            if let Ok(p) = shared.params.lock() {
+            // Non-blocking parameter, AutoEq, Head-Tracking & HRIR/SOFA sync (audio thread NEVER stalls!)
+            let pending_hrir = shared.pending_hrir.try_lock().ok().and_then(|mut g| g.take());
+            if let Ok(p) = shared.params.try_lock() {
                 proc.sync_params(&p, pending_hrir);
+            } else if let Some(bank) = pending_hrir {
+                if let Ok(mut g) = shared.pending_hrir.try_lock() {
+                    *g = Some(bank);
+                }
             }
             if let Ok(aeq) = shared.autoeq_profile.try_lock() {
                 proc.set_autoeq_profile(&aeq);
@@ -854,10 +897,9 @@ fn run_wasapi_live_loop(
             let (ht_yaw, ht_pitch) = shared.head_track.read_audio_angles();
             proc.set_head_pose(ht_yaw, ht_pitch);
 
-            // Process exact BLOCK_SIZE frames
+            // Process exact BLOCK_SIZE frames; only drop backlog on extreme OS sleep stalls (> 210 ms)
             let blk_samples = BLOCK_SIZE * (cap_ch as usize);
-            // Latency guard: never let backlog exceed 4 blocks (~42 ms)
-            if accum.len() > blk_samples * 5 {
+            if accum.len() > blk_samples * 20 {
                 let drop_n = accum.len() - blk_samples * 2;
                 accum.drain(0..drop_n);
             }
@@ -876,11 +918,39 @@ fn run_wasapi_live_loop(
                 let fill_ms = (cur_pad as f32) * 1000.0 / (out_sr.max(1) as f32);
                 buf_fill_ema = 0.85 * buf_fill_ema + 0.15 * fill_ms;
 
+                // Click-free ±1-sample adaptive drift governor prevents Bluetooth clock-drift tearing!
+                drift_buf.clear();
+                if cur_pad > high_pad_frames {
+                    drift_trims = drift_trims.saturating_add(1);
+                    let n = BLOCK_SIZE - 1;
+                    let ratio = (BLOCK_SIZE - 1) as f32 / (n - 1) as f32;
+                    for j in 0..n {
+                        let pos = j as f32 * ratio;
+                        let idx = (pos as usize).min(BLOCK_SIZE - 2);
+                        let frac = pos - idx as f32;
+                        drift_buf.push(out_blk[idx * 2] * (1.0 - frac) + out_blk[(idx + 1) * 2] * frac);
+                        drift_buf.push(out_blk[idx * 2 + 1] * (1.0 - frac) + out_blk[(idx + 1) * 2 + 1] * frac);
+                    }
+                } else if cur_pad < low_pad_frames {
+                    drift_trims = drift_trims.saturating_add(1);
+                    let n = BLOCK_SIZE + 1;
+                    let ratio = (BLOCK_SIZE - 1) as f32 / (n - 1) as f32;
+                    for j in 0..n {
+                        let pos = j as f32 * ratio;
+                        let idx = (pos as usize).min(BLOCK_SIZE - 2);
+                        let frac = pos - idx as f32;
+                        drift_buf.push(out_blk[idx * 2] * (1.0 - frac) + out_blk[(idx + 1) * 2] * frac);
+                        drift_buf.push(out_blk[idx * 2 + 1] * (1.0 - frac) + out_blk[(idx + 1) * 2 + 1] * frac);
+                    }
+                } else {
+                    drift_buf.extend_from_slice(&out_blk);
+                }
+
                 if out_sr == SAMPLE_RATE as u32 {
-                    write_stereo_to_render(&out_ac, &out_rc, out_ch as usize, out_buf, &out_blk, stop);
+                    write_stereo_to_render(&out_ac, &out_rc, out_ch as usize, out_buf, &drift_buf, stop);
                 } else {
                     out_rs_buf.clear();
-                    out_rs.process(&out_blk, &mut out_rs_buf);
+                    out_rs.process(&drift_buf, &mut out_rs_buf);
                     write_stereo_to_render(&out_ac, &out_rc, out_ch as usize, out_buf, &out_rs_buf, stop);
                 }
                 started_writing = true;
@@ -890,6 +960,7 @@ fn run_wasapi_live_loop(
                     if let Ok(mut t) = shared.telemetry.try_lock() {
                         let mut snap = proc.snapshot();
                         snap.buf_fill_ms = buf_fill_ema;
+                        snap.drift_trims = drift_trims;
                         snap.underruns = underruns;
                         *t = snap;
                     }
@@ -897,7 +968,7 @@ fn run_wasapi_live_loop(
             }
 
             if !got_packet {
-                std::thread::sleep(Duration::from_millis(2));
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
 
@@ -1002,12 +1073,11 @@ fn run_wasapi_video_sync_loop(
                     let nf = num_frames as usize;
                     let ch = cap_ch as usize;
                     if (flags & 0x2) != 0 || data_ptr.is_null() {
-                        let nf_48 = if cap_sr == SAMPLE_RATE as u32 {
-                            nf
+                        if cap_sr == SAMPLE_RATE as u32 {
+                            accum.resize(accum.len() + nf * ch, 0.0);
                         } else {
-                            ((nf as f64) * (SAMPLE_RATE as f64) / (cap_sr.max(1) as f64)).round().max(1.0) as usize
-                        };
-                        accum.resize(accum.len() + nf_48 * ch, 0.0);
+                            cap_rs.process_zeros(nf, &mut accum);
+                        }
                     } else {
                         let slice = std::slice::from_raw_parts(data_ptr as *const f32, nf * ch);
                         if cap_sr == SAMPLE_RATE as u32 {
@@ -1052,7 +1122,7 @@ fn run_wasapi_video_sync_loop(
                 dsp_ms_ema = 0.85 * dsp_ms_ema + 0.15 * dt_ms;
                 accum.drain(0..blk_samples);
 
-                // Click-free Â±1-sample adaptive drift governor holds steady ~18-22 ms fill!
+                // Click-free ±1-sample adaptive drift governor holds steady ~18-24 ms fill (for BOTH 48k AND 44.1k/96k outputs!)
                 let cur_pad = out_ac.GetCurrentPadding().unwrap_or(0);
                 if started_writing && cur_pad == 0 {
                     underruns = underruns.saturating_add(1);
@@ -1061,38 +1131,36 @@ fn run_wasapi_video_sync_loop(
                 buf_fill_ema = 0.85 * buf_fill_ema + 0.15 * fill_ms;
 
                 drift_buf.clear();
-                if out_sr == SAMPLE_RATE as u32 {
-                    if cur_pad > high_pad_frames {
-                        drift_trims = drift_trims.saturating_add(1);
-                        // Trim 1 single frame smoothly (0.39% inaudible micro-rate adjust -> zero clicks!)
-                        let n = VIDEO_BLOCK_SIZE - 1;
-                        let ratio = (VIDEO_BLOCK_SIZE - 1) as f32 / (n - 1) as f32;
-                        for j in 0..n {
-                            let pos = j as f32 * ratio;
-                            let idx = (pos as usize).min(VIDEO_BLOCK_SIZE - 2);
-                            let frac = pos - idx as f32;
-                            drift_buf.push(out_blk[idx * 2] * (1.0 - frac) + out_blk[(idx + 1) * 2] * frac);
-                            drift_buf.push(out_blk[idx * 2 + 1] * (1.0 - frac) + out_blk[(idx + 1) * 2 + 1] * frac);
-                        }
-                    } else if cur_pad < low_pad_frames {
-                        drift_trims = drift_trims.saturating_add(1);
-                        // Pad 1 single frame smoothly to prevent Bluetooth A2DP underrun clicks!
-                        let n = VIDEO_BLOCK_SIZE + 1;
-                        let ratio = (VIDEO_BLOCK_SIZE - 1) as f32 / (n - 1) as f32;
-                        for j in 0..n {
-                            let pos = j as f32 * ratio;
-                            let idx = (pos as usize).min(VIDEO_BLOCK_SIZE - 2);
-                            let frac = pos - idx as f32;
-                            drift_buf.push(out_blk[idx * 2] * (1.0 - frac) + out_blk[(idx + 1) * 2] * frac);
-                            drift_buf.push(out_blk[idx * 2 + 1] * (1.0 - frac) + out_blk[(idx + 1) * 2 + 1] * frac);
-                        }
-                    } else {
-                        drift_buf.extend_from_slice(&out_blk);
+                if cur_pad > high_pad_frames {
+                    drift_trims = drift_trims.saturating_add(1);
+                    let n = VIDEO_BLOCK_SIZE - 1;
+                    let ratio = (VIDEO_BLOCK_SIZE - 1) as f32 / (n - 1) as f32;
+                    for j in 0..n {
+                        let pos = j as f32 * ratio;
+                        let idx = (pos as usize).min(VIDEO_BLOCK_SIZE - 2);
+                        let frac = pos - idx as f32;
+                        drift_buf.push(out_blk[idx * 2] * (1.0 - frac) + out_blk[(idx + 1) * 2] * frac);
+                        drift_buf.push(out_blk[idx * 2 + 1] * (1.0 - frac) + out_blk[(idx + 1) * 2 + 1] * frac);
                     }
+                } else if cur_pad < low_pad_frames {
+                    drift_trims = drift_trims.saturating_add(1);
+                    let n = VIDEO_BLOCK_SIZE + 1;
+                    let ratio = (VIDEO_BLOCK_SIZE - 1) as f32 / (n - 1) as f32;
+                    for j in 0..n {
+                        let pos = j as f32 * ratio;
+                        let idx = (pos as usize).min(VIDEO_BLOCK_SIZE - 2);
+                        let frac = pos - idx as f32;
+                        drift_buf.push(out_blk[idx * 2] * (1.0 - frac) + out_blk[(idx + 1) * 2] * frac);
+                        drift_buf.push(out_blk[idx * 2 + 1] * (1.0 - frac) + out_blk[(idx + 1) * 2 + 1] * frac);
+                    }
+                } else {
+                    drift_buf.extend_from_slice(&out_blk);
+                }
+                if out_sr == SAMPLE_RATE as u32 {
                     write_stereo_to_render(&out_ac, &out_rc, out_ch as usize, out_buf, &drift_buf, stop);
                 } else {
                     out_rs_buf.clear();
-                    out_rs.process(&out_blk, &mut out_rs_buf);
+                    out_rs.process(&drift_buf, &mut out_rs_buf);
                     write_stereo_to_render(&out_ac, &out_rc, out_ch as usize, out_buf, &out_rs_buf, stop);
                 }
                 started_writing = true;
