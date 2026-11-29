@@ -1,0 +1,26 @@
+# Rust build artifacts & deployed standalone binaries (published via GitHub Releases)
+rust_app/target/
+OpenSCQ30_5D_AI_Studio.exe
+rust_app/OpenSCQ30_5D_AI_Studio.exe
+rust_app/OpenSCQ30_5D_AI_Studio.prev.exe
+*.prev.exe
+*.tmp
+*.pdb
+
+# Local shortcuts & generated benchmark/diagnostic logs
+*.lnk
+rust_bench_result.txt
+gpu_check_result.txt
+
+# Legacy local prototype & external installer staging folders (root-only!)
+/build/
+/dist/
+/src/
+/virtual-surround-sound/
+/main.py
+/build_exe.py
+/OpenSCQ30_5D_AI_Studio.spec
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
